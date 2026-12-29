@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.spec
+build/
+dist/
+*.exe
+*.zip
+*.log
+.env*
+*.local
+settings.json
+favorites.json
+island_config.json

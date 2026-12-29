@@ -1,0 +1,595 @@
+"""Media Island for Windows. Run with pythonw island.py or run.bat."""
+import ctypes
+from ctypes import wintypes
+import json
+import logging
+import os
+from pathlib import Path
+import sys
+import time
+
+from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer
+from PySide6.QtGui import QCursor, QIcon, QPainter, QPainterPath
+from PySide6.QtWidgets import (QApplication, QMenu, QSystemTrayIcon, QWidget, QLabel,
+                               QVBoxLayout, QHBoxLayout, QSlider, QWidgetAction)
+
+from artwork import app_icon
+from media import MediaBridge, Sound, clamp
+from player_ui import is_yandex, YANDEX
+from motion import Hover, Spring
+from skin import CH, CW, H, MARGIN, SLIDERS, W, Skin, lerp
+
+APP = "Media Island"
+SERVER = r"Local\MediaIsland.Desktop.v2"
+DATA = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Media Island"
+
+
+def read_config(filename):
+    try:
+        data = json.loads(filename.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def on_screen(anchor, area):
+    """The persisted point is always the top center of the *compact* pill."""
+    return QPoint(int(clamp(anchor.x(), area.left() + CW // 2, area.right() + 1 - CW // 2)),
+                  int(clamp(anchor.y(), area.top(), area.bottom() + 1 - CH)))
+
+
+def frames(anchor, area):
+    x, y = anchor.x(), anchor.y()
+    small = QRectF(x - CW / 2, y, CW, CH)
+    wide = QRectF(clamp(x - W / 2, area.left(), area.right() + 1 - W),
+                  clamp(y, area.top(), area.bottom() + 1 - H), W, H)
+    return small, wide
+
+
+class Island(QWidget):
+    def __init__(self, bridge, config=DATA / "settings.json", use_tray=True):
+        super().__init__(None, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint |
+                         Qt.WindowType.WindowStaysOnTopHint |
+                         Qt.WindowType.NoDropShadowWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.setMouseTracking(True)
+        self.setWindowTitle(APP)
+        self.setFixedSize(W + 2 * MARGIN, H + 2 * MARGIN)
+        self.bridge, self.config = bridge, config
+        self.skin, self.hover, self.spring = Skin(), Hover(), Spring()
+        self.down_at = self.drag_origin = None
+        self.dragged = False
+        self.vol_until = self.seek_until = 0.0
+        self._last = time.monotonic()
+        self._tray = None
+        self._quitting = False
+        cfg = read_config(config)
+        opacity = cfg.get("opacity", .91)
+        self.skin.opacity = opacity if type(opacity) in (float, int) and 0 <= opacity <= 1 else .91
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.timeout.connect(self.save)
+        self._notice_until = 0
+        self._press_snapshot = Sound()
+        self._drag_offset = 0
+        self.favorites_path = self.config.with_name("favorites.json")
+        self.favorites = read_config(self.favorites_path)
+        self.favorites = {k: v for k, v in self.favorites.items() if isinstance(v, str)}
+        self.skin.reduced = cfg.get("reduced") is True
+        self.anchor = self.default_anchor()
+        if type(cfg.get("cx")) is int and type(cfg.get("y")) is int:
+            try:
+                self.anchor = QPoint(cfg["cx"], cfg["y"])
+            except OverflowError:
+                self.anchor = self.default_anchor()
+        elif config == DATA / "settings.json":
+            folder = Path(sys.executable if getattr(sys, "frozen", False) else __file__).parent
+            old = read_config(folder / "island_config.json")
+            if all(type(old.get(k)) is int and abs(old[k]) < 100000 for k in ("x", "y")):
+                self.anchor = QPoint(old["x"] + 120, old["y"])
+        self.layout_island()
+        self.menu = self.make_menu()
+        if use_tray and QSystemTrayIcon.isSystemTrayAvailable():
+            self._tray = QSystemTrayIcon(QApplication.windowIcon(), self)
+            self._tray.setToolTip(APP)
+            self._tray.setContextMenu(self.menu)
+            self._tray.activated.connect(self.tray_activated)
+            self._tray.show()
+        self.timer = QTimer(self)
+        self.timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self.timer.timeout.connect(self.tick)
+        app = QApplication.instance()
+        for screen in app.screens():
+            self.observe_screen(screen)
+        app.screenAdded.connect(self.observe_screen)
+        app.screenRemoved.connect(self.layout_island)
+
+    def observe_screen(self, screen):
+        screen.availableGeometryChanged.connect(self.layout_island)
+
+    @staticmethod
+    def default_anchor():
+        area = QApplication.primaryScreen().availableGeometry()
+        return QPoint(area.x() + area.width() // 2, area.top() + 14)
+
+    def layout_island(self, *_):
+        screen = QApplication.screenAt(self.anchor)
+        if screen is None:
+            self.anchor = self.default_anchor()
+            screen = QApplication.primaryScreen()
+        area = screen.availableGeometry()
+        self.anchor = on_screen(self.anchor, area)
+        small, wide = frames(self.anchor, area)
+        offset = wide.topLeft().toPoint() - QPoint(MARGIN, MARGIN)
+        self.small = small.translated(-offset)
+        self.wide = wide.translated(-offset)
+        self.move(offset)
+        self.update()
+
+    def box(self):
+        t = self.spring.value
+        return QRectF(lerp(self.small.x(), self.wide.x(), t),
+                      lerp(self.small.y(), self.wide.y(), t),
+                      lerp(CW, W, t), lerp(CH, H, t))
+
+    def inside(self, point):
+        box = self.box()
+        radius = lerp(CH / 2, 32, clamp(self.spring.value))
+        path = QPainterPath()
+        path.addRoundedRect(box, radius, radius)
+        return path.contains(QPointF(point))
+
+    def hit(self, point):
+        if not self.inside(point):
+            return ""
+        return self.skin.hit(QPointF(point) - self.box().topLeft(), self.spring.value)
+
+    def save(self):
+        cfg = dict(cx=self.anchor.x(), y=self.anchor.y(),
+                   opacity=self.skin.opacity, reduced=self.skin.reduced)
+        try:
+            self.config.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.config.with_suffix(".tmp")
+            tmp.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+            tmp.replace(self.config)
+        except OSError:
+            logging.warning("Could not save preferences")
+
+    def make_menu(self):
+        menu = QMenu(self)
+        menu.setStyleSheet("""
+            QMenu { background:#202026; color:#f4f4f8; padding:5px;
+                    border:1px solid #47474f; font: 10pt 'Segoe UI'; }
+            QMenu::item { padding:7px 25px 7px 24px; border-radius:5px; }
+            QMenu::item:selected { background:#41414b; }
+            QMenu::item:disabled { color:#87878d; }
+            QMenu::separator { height:1px; background:#393941; margin:4px 9px; }
+        """)
+        show = menu.addAction("Показать островок")
+        show.triggered.connect(self.toggle_window)
+        pin = menu.addAction("Оставить раскрытым")
+        pin.setCheckable(True)
+        pin.triggered.connect(self.toggle_pin)
+        reset = menu.addAction("Вернуть наверх по центру")
+        reset.triggered.connect(self.reset_position)
+        menu.addSeparator()
+        opacity = QWidgetAction(menu)
+        panel = QWidget(menu)
+        panel.setMinimumWidth(250)
+        panel.setStyleSheet("""
+          QLabel { color:#eeeef5; font:10pt 'Segoe UI'; background:transparent; }
+          QLabel#percent { color:#ffb6a1; font-weight:600; }
+          QSlider::groove:horizontal { height:5px; background:#494953; border-radius:2px; }
+          QSlider::sub-page:horizontal { background:#ffad98; border-radius:2px; }
+          QSlider::handle:horizontal { width:14px; margin:-5px 0; border-radius:7px; background:white; }
+        """)
+        col = QVBoxLayout(panel)
+        col.setContentsMargins(15, 5, 15, 4)
+        col.setSpacing(2)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Прозрачность фона"))
+        row.addStretch()
+        self.percent = QLabel()
+        self.percent.setObjectName("percent")
+        row.addWidget(self.percent)
+        col.addLayout(row)
+        self.transparency = QSlider(Qt.Orientation.Horizontal)
+        self.transparency.setAccessibleName("Прозрачность фона в процентах")
+        self.transparency.setRange(0, 100)
+        self.transparency.setPageStep(5)
+        self.transparency.setMinimumHeight(23)
+        self.transparency.setValue(round((1 - self.skin.opacity) * 100))
+        self.percent.setText(f"{self.transparency.value()}%")
+        self.transparency.valueChanged.connect(self.set_transparency)
+        col.addWidget(self.transparency)
+        opacity.setDefaultWidget(panel)
+        menu.addAction(opacity)
+        reduced = menu.addAction("Уменьшить движение")
+        reduced.setCheckable(True)
+        reduced.setChecked(self.skin.reduced)
+        reduced.triggered.connect(self.set_reduced)
+        self.saved_menu = menu.addMenu("Любимое на этом ПК")
+        self.saved_menu.aboutToShow.connect(self.fill_favorites)
+        menu.addSeparator()
+        menu.addAction("Выход").triggered.connect(QApplication.instance().quit)
+
+        def prepare():
+            show.setText("Скрыть в трей" if self.isVisible() else "Показать островок")
+            show.setEnabled(bool(self._tray))
+            pin.setChecked(self.hover.pinned)
+        menu.aboutToShow.connect(prepare)
+        return menu
+
+    def toggle_pin(self):
+        self.hover.pinned = not self.hover.pinned
+        if self.hover.pinned:
+            if not self.isVisible():
+                self.reveal()
+            self.hover.expanded = True
+        self.hover.since = time.monotonic()
+        self.update()
+
+    def reset_position(self):
+        self.anchor = self.default_anchor()
+        self.layout_island()
+        self.save()
+        self.reveal()
+
+    def set_transparency(self, percent):
+        self.percent.setText(f"{percent}%")
+        self.skin.opacity = round(1 - percent / 100, 2)
+        self._save_timer.start(180)
+        self.update()
+
+    def fill_favorites(self):
+        menu = self.saved_menu
+        menu.clear()
+        if not self.favorites:
+            menu.addAction("Здесь пока нет треков").setEnabled(False)
+            return
+        menu.addAction("Локальные закладки").setEnabled(False)
+        for key, title in reversed(self.favorites.items()):
+            item = menu.addMenu(title.replace("&", "&&")[:75])
+            item.addAction("Скопировать").triggered.connect(
+                lambda checked=False, t=title: QApplication.clipboard().setText(t))
+            item.addAction("Убрать из списка").triggered.connect(
+                lambda checked=False, k=key: self.local_favorite(k))
+
+    def local_favorite(self, key, title=None):
+        updated = self.favorites.copy()
+        if key in updated:
+            updated.pop(key)
+            message = "Убрано из списка на ПК"
+        elif title:
+            updated[key] = title
+            message = "Сохранено только на этом ПК"
+        else:
+            return
+        try:
+            self.favorites_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.favorites_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(updated, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(self.favorites_path)
+            self.favorites = updated
+        except OSError:
+            message = "Не удалось сохранить на ПК"
+        self.skin.notice = message
+        self._notice_until = time.monotonic() + 2.8
+        self.update()
+
+    def like(self, snapshot):
+        tr = self.skin.track
+        if not tr.title or self.bridge.track.key != tr.key:
+            return
+        if is_yandex(tr.app_id) or snapshot.service == YANDEX or (snapshot.heart and snapshot.key == tr.key):
+            if snapshot.key != tr.key:
+                snapshot = Sound(key=tr.key)
+            if snapshot.heart == "pending":
+                return
+            self.skin.notice = "Проверяю в плеере…"
+            self._notice_until = time.monotonic() + .55
+            self.bridge.adjust("like", None, snapshot)
+        else:
+            title = " — ".join(v for v in (tr.artist, tr.title) if v)
+            self.local_favorite(json.dumps(tr.key, ensure_ascii=False), title)
+
+    def set_reduced(self, value):
+        self.skin.reduced = value
+        self.save()
+        self.update()
+
+    def tray_activated(self, reason):
+        if reason == QSystemTrayIcon.ActivationReason.DoubleClick:
+            self.toggle_window()
+
+    def toggle_window(self):
+        if self.isVisible():
+            self.hide_to_tray()
+        else:
+            self.reveal()
+
+    def hide_to_tray(self):
+        if not self._tray:
+            self.hover.fold()
+            return
+        self.hover = Hover()
+        self.spring.snap(0)
+        self.skin.pressed = self.skin.hot = ""
+        self.down_at = None
+        self.timer.stop()
+        self.bridge.expanded = False
+        self.bridge.visible = False
+        self.hide()
+
+    def reveal(self):
+        self.bridge.visible = True
+        self.bridge.command("refresh")
+        self.layout_island()
+        self.show()
+        self.raise_()
+        self._last = time.monotonic()
+        self.timer.start(16)
+        self.tick()
+        self.update()
+
+    def shutdown(self):
+        self._quitting = True
+        if self._save_timer.isActive():
+            self._save_timer.stop()
+            self.save()
+        self.timer.stop()
+        if self._tray:
+            self._tray.hide()
+        self.bridge.close()
+
+    def closeEvent(self, event):
+        if self._quitting:
+            event.accept()
+        else:
+            event.ignore()
+            self.hide_to_tray()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape:
+            self.hide_to_tray()
+        elif event.key() == Qt.Key.Key_Space and self.skin.track.toggle:
+            if not event.isAutoRepeat():
+                self.bridge.command("toggle")
+        else:
+            super().keyPressEvent(event)
+
+    def contextMenuEvent(self, event):
+        self.menu.popup(event.globalPos())
+
+    def mousePressEvent(self, event):
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+        self.skin.pressed = self.hit(event.position())
+        if self.skin.pressed in ("", "disabled"):
+            self.skin.pressed = ""
+            return
+        self.down_at = event.globalPosition().toPoint()
+        self._press_snapshot = self.skin.sound
+        self._press_key = self.skin.track.key
+        if self.skin.pressed in ("volume", "mute"):
+            self.bridge.volume_hold = self._press_snapshot.token
+        self._drag_offset = 0
+        if self.skin.pressed == "volume":
+            start, end, _ = SLIDERS["volume"]
+            x = event.position().x() - self.box().center().x() + W / 2
+            # A stray click on the far right must not instantly jump to 100%.
+            self._drag_offset = max(0, (x-start)/(end-start) - self.skin.sound.volume - .05)
+        self.drag_origin = self.anchor
+        self.dragged = False
+        if self.skin.pressed in SLIDERS:
+            self.slide(event.position())
+        self.timer.start(16)
+        self.update()
+
+    def mouseMoveEvent(self, event):
+        if self.down_at is not None:
+            if self.skin.pressed == "body":
+                pos = event.globalPosition().toPoint()
+                delta = pos - self.down_at
+                if delta.manhattanLength() >= 5 or self.dragged:
+                    self.dragged = True
+                    screen = QApplication.screenAt(pos) or self.screen()
+                    self.anchor = on_screen(self.drag_origin + delta, screen.availableGeometry())
+                    self.layout_island()
+            elif self.skin.pressed in SLIDERS:
+                self.slide(event.position())
+        else:
+            self.refresh_hover(event.position())
+
+    def mouseReleaseEvent(self, event):
+        if event.button() != Qt.MouseButton.LeftButton or self.down_at is None:
+            return
+        key = self.skin.pressed
+        if key in SLIDERS:
+            self.slide(event.position())
+            if key == "seek":
+                self.bridge.command(key, self.skin.seek_preview)
+                self.seek_until = time.monotonic() + .82
+        elif self.dragged:
+            self.save()
+        elif key == self.hit(event.position()):
+            if key in self.skin.movement and not self.skin.reduced:
+                # Even a click shorter than one frame gives a visible impulse.
+                pulse = self.skin.movement[key]
+                pulse.value = max(.7, pulse.value)
+                pulse.velocity = 0
+            if key == "body":
+                if self.hover.expanded:
+                    self.hover.fold()
+                else:
+                    self.hover.expanded = True
+                    self.hover.blocked = False
+            elif key == "pin":
+                self.toggle_pin()
+            elif key == "hide":
+                self.hide_to_tray()
+            elif key == "like" and self._press_key == self.skin.track.key:
+                self.like(self._press_snapshot)
+            elif key == "mute":
+                self.bridge.adjust("mute", None, self._press_snapshot)
+            elif key in ("toggle", "next", "prev"):
+                self.bridge.command(key)
+        self.skin.pressed = ""
+        self.bridge.volume_hold = ()
+        self.down_at = None
+        self.hover.since = time.monotonic()
+        self.update()
+
+    def slide(self, pos):
+        key = self.skin.pressed
+        start, end, _ = SLIDERS[key]
+        x = pos.x() - self.box().center().x() + W / 2
+        value = clamp((x - start) / (end - start))
+        if key == "volume":
+            self.set_volume((x - start) / (end - start) - self._drag_offset, self._press_snapshot)
+        else:
+            self.skin.seek_preview = value
+
+    def set_volume(self, value, snapshot=None):
+        snapshot = snapshot or self.skin.sound
+        if (not snapshot.available or snapshot.token != self.skin.sound.token or
+                snapshot.key != self.bridge.track.key):
+            return
+        self.skin.volume_preview = clamp(value)
+        self.bridge.adjust("volume", self.skin.volume_preview, snapshot)
+        self.vol_until = time.monotonic() + .23
+        self.update()
+
+    def wheelEvent(self, event):
+        if self.hit(event.position()) in ("volume", "mute"):
+            value = self.skin.volume_preview
+            value = self.skin.sound.volume if value is None else value
+            self.set_volume(value + event.angleDelta().y() / 120 * .02)
+            event.accept()
+        else:
+            event.ignore()
+
+    def refresh_hover(self, point):
+        key = self.hit(point)
+        if key != self.skin.hot:
+            self.skin.hot = key
+            if key == "body":
+                self.setCursor(Qt.CursorShape.OpenHandCursor)
+            elif key in ("", "disabled"):
+                self.unsetCursor()
+            else:
+                self.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.update()
+
+    def tick(self):
+        now = time.monotonic()
+        dt, self._last = min(.1, now - self._last), now
+        cursor = self.mapFromGlobal(QCursor.pos())
+        inside = self.inside(cursor)
+        held = self.down_at is not None or self.menu.isVisible()
+        self.hover.sample(inside, held, now)
+        self.bridge.expanded = self.hover.expanded
+        s = self.skin
+        was_moving = self.spring.moving or self.hover.expanded != self.spring.target
+        if self.hover.expanded != self.spring.target:
+            self.spring.target = float(self.hover.expanded)
+            s.expanded_at = now
+            if not self.hover.expanded:
+                s.appear_at = now
+            dt = min(dt, .016)
+        if s.reduced:
+            self.spring.snap(self.spring.target)
+        else:
+            self.spring.step(dt, 20 if self.hover.expanded else 22, .76)
+        pin_changed = s.pinned != self.hover.pinned
+        s.pinned = self.hover.pinned
+        self.refresh_hover(cursor)
+        old_preview = s.volume_preview, s.seek_preview
+        if now > self.vol_until and s.pressed != "volume":
+            s.volume_preview = None
+        if now > self.seek_until and s.pressed != "seek":
+            s.seek_preview = None
+        track, sound = self.bridge.track, self.bridge.sound
+        if sound.key != track.key:
+            sound = Sound()
+        prior = (s.local_like, s.notice)
+        if now >= self._notice_until or s.track.key != track.key:
+            s.notice = ""
+        s.local_like = (not is_yandex(track.app_id) and sound.service != YANDEX and
+                        json.dumps(track.key, ensure_ascii=False) in self.favorites)
+        if sound.token != s.sound.token or track.key != s.track.key:
+            s.volume_preview = None
+            self.vol_until = 0
+            if s.pressed in ("volume", "mute") or (s.pressed == "like" and track.key != s.track.key):
+                self.bridge.volume_hold = ()
+                self.down_at = None
+                s.pressed = ""
+        changed = (s.track != track or s.sound != sound or
+                   prior != (s.local_like, s.notice) or
+                   old_preview != (s.volume_preview, s.seek_preview))
+        if s.track.key != track.key:
+            s.seek_preview = None
+            if s.pressed == "seek":
+                s.pressed = ""
+                self.down_at = None
+        s.sync(track, sound, now, dt)
+        busy = self.spring.moving or held or s.fade < 1 or any(
+            x.moving for seq in (s.hover, s.movement) for x in seq.values())
+        animated = (track.playing or s.scroll) and not s.reduced
+        if busy or was_moving or changed or animated or pin_changed:
+            self.update()
+        interval = 16 if busy else 32 if animated or inside else 55
+        if interval != self.timer.interval():
+            self.timer.start(interval)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        try:
+            self.skin.paint(p, self.box(), self.spring.value, time.monotonic())
+        finally:
+            p.end()
+
+
+def instance_event(name=SERVER):
+    """Create one auto-reset event per Windows session. A second launch reveals it."""
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateEventW.argtypes = (wintypes.LPVOID, wintypes.BOOL,
+                                    wintypes.BOOL, wintypes.LPCWSTR)
+    kernel.CreateEventW.restype = wintypes.HANDLE
+    kernel.SetEvent.argtypes = kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    handle = kernel.CreateEventW(None, False, False, name)
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+        kernel.SetEvent(handle)
+        kernel.CloseHandle(handle)
+        return None
+    return handle
+
+
+def main():
+    handle = instance_event()
+    if handle is None:
+        return 0
+    app = QApplication(sys.argv)
+    app.setApplicationName(APP)
+    app.setQuitOnLastWindowClosed(False)
+    app.setWindowIcon(QIcon(app_icon()))
+    window = Island(MediaBridge())
+    wake = QTimer(app)
+    def check_relaunch():
+        if ctypes.windll.kernel32.WaitForSingleObject(wintypes.HANDLE(handle), 0) == 0:
+            window.reveal()
+    wake.timeout.connect(check_relaunch)
+    wake.start(300)
+    app.aboutToQuit.connect(window.shutdown)
+    window.reveal()
+    code = app.exec()
+    wake.stop()
+    ctypes.windll.kernel32.CloseHandle(wintypes.HANDLE(handle))
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

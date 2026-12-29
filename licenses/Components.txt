@@ -1,0 +1,24 @@
+Media Island for Windows x64
+
+The source distribution includes build.bat and requirements.txt for rebuilding
+the application and replacing its dynamically loaded Qt libraries with compatible
+builds. Python, the application and its dependencies are packaged by PyInstaller.
+
+Qt 6.12.1, PySide6 Essentials 6.12.1 and Shiboken6 6.12.1
+Copyright The Qt Company Ltd and other contributors.
+Distributed under GNU LGPL version 3. See LGPL-3.0-only.txt and GPL-3.0-only.txt.
+Qt source and source releases
+https://download.qt.io/official_releases/qt/6.12/6.12.1/
+https://code.qt.io/cgit/qt/qtbase.git/
+https://code.qt.io/cgit/pyside/pyside-setup.git/
+Python bindings
+https://pypi.org/project/PySide6-Essentials/6.12.1/
+https://pypi.org/project/shiboken6/6.12.1/
+
+Additional components and corresponding notices
+Python 3.12.16     Python.txt
+comtypes 1.5.1     comtypes.txt
+psutil 7.2.2       psutil.txt
+pycaw 20260927      pycaw.txt
+winsdk 1.0.0b10    winsdk.txt
+PyInstaller 6.22.3 PyInstaller.txt

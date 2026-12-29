@@ -1,0 +1,320 @@
+"""Regression tests. No playback or system sound changes."""
+import asyncio
+import ctypes
+from ctypes import wintypes
+from datetime import datetime, timedelta, timezone
+import os
+from pathlib import Path
+import tempfile
+import time
+from types import SimpleNamespace
+import unittest
+from dataclasses import replace
+from unittest.mock import AsyncMock, patch
+
+os.environ["QT_QPA_PLATFORM"] = "offscreen"
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, Qt
+from PySide6.QtGui import QMouseEvent
+from PySide6.QtWidgets import QApplication
+
+from island import Island, frames, instance_event, on_screen, read_config
+from media import MediaBridge, Sound, Status, Track
+from motion import Hover, Spring, marquee_offset
+from skin import W, H, CW, CH, BUTTONS
+
+
+class MotionTest(unittest.TestCase):
+    def test_spring_interrupt_and_settle(self):
+        spring = Spring(target=1)
+        spring.step(.07)
+        self.assertTrue(0 < spring.value < 1)
+        spring.target = 0
+        for i in range(60):
+            spring.step(1 / 60)
+        self.assertEqual(spring.value, 0)
+        spring.target = 1
+        seq = []
+        for i in range(60):
+            spring.step(1 / 60)
+            seq.append(spring.value)
+        self.assertTrue(1 < max(seq) < 1.05)
+        self.assertFalse(spring.moving)
+
+    def test_hover_cancel_pin_and_drag(self):
+        h = Hover()
+        h.sample(True, False, 0)
+        h.sample(False, False, .05)
+        self.assertFalse(h.expanded)
+        h.sample(True, False, .1)
+        h.sample(True, False, .23)
+        self.assertTrue(h.expanded)
+        h.sample(False, False, .25)
+        h.sample(False, False, .4)
+        self.assertTrue(h.expanded)
+        h.sample(False, True, 1)
+        h.sample(False, True, 3)
+        self.assertTrue(h.expanded)
+        h.sample(False, False, 3.25)
+        self.assertFalse(h.expanded)
+        h.pinned = True
+        h.sample(False, False, 4)
+        self.assertTrue(h.expanded)
+        h.fold()
+        h.sample(True, False, 5)
+        h.sample(True, False, 6)
+        self.assertFalse(h.expanded)
+        h.sample(False, False, 6.1)
+        h.sample(True, False, 7)
+        h.sample(True, False, 7.2)
+        self.assertTrue(h.expanded)
+
+    def test_bounds_and_anchor(self):
+        for area in (QRect(-1920, 0, 1920, 1030), QRect(0, -900, 1080, 900)):
+            for corner in (area.bottomLeft(), area.topLeft(), area.topRight(),
+                           area.bottomRight(), area.center()):
+                anchor = on_screen(corner, area)
+                small, wide = frames(anchor, area)
+                self.assertTrue(area.contains(wide.toRect()))
+                self.assertTrue(wide.contains(small))
+                self.assertEqual(small.center().x(), anchor.x())
+                self.assertEqual(small.top(), anchor.y())
+                self.assertEqual(small, frames(anchor, area)[0])
+
+    def test_marquee(self):
+        xs = [marquee_offset(260, i / 60) for i in range(4000)]
+        self.assertEqual(min(xs), 0)
+        self.assertEqual(max(xs), 260)
+        self.assertLess(max(abs(a - b) for a, b in zip(xs, xs[1:])), .501)
+
+
+class FakeBridge:
+    def __init__(self):
+        self.track = Track("demo", "Ночное небо", "Искра", b"", True,
+                           True, True, True, True, 240, 16, time.monotonic())
+        self.sound = Sound(True, .65, False, .1, "player", self.track.key, ("player", 42))
+        self.commands = []
+
+    def command(self, *args):
+        self.commands.append(args)
+
+    def adjust(self, action, value, snapshot):
+        self.commands.append((action,) if value is None else (action, value))
+
+    def close(self):
+        pass
+
+
+class WidgetTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.bridge = FakeBridge()
+        self.w = Island(self.bridge, Path(self.tmp.name) / "cfg.json", use_tray=False)
+        self.w.show()
+        self.w.tick()
+        self.w.timer.stop()
+
+    def tearDown(self):
+        self.w.shutdown()
+        self.w.close()
+        self.w.deleteLater()
+        self.app.processEvents()
+        self.tmp.cleanup()
+
+    def send(self, kind, pos):
+        local = self.w.box().topLeft() + QPointF(*pos)
+        left = Qt.MouseButton.LeftButton
+        none = Qt.MouseButton.NoButton
+        ev = QMouseEvent(kind, local, self.w.mapToGlobal(local),
+                         none if kind == QEvent.Type.MouseMove else left,
+                         none if kind == QEvent.Type.MouseButtonRelease else left,
+                         Qt.KeyboardModifier.NoModifier)
+        QApplication.sendEvent(self.w, ev)
+
+    def click(self, point):
+        self.send(QEvent.Type.MouseButtonPress, point)
+        self.send(QEvent.Type.MouseButtonRelease, point)
+
+    def test_native_hover_cycles_no_drift(self):
+        w = self.w
+        original = w.box().translated(w.pos())
+        inside = original.center().toPoint()
+        outside = inside + QPoint(300, 350)
+        with patch("island.QCursor") as cursor, patch("island.time.monotonic") as clock:
+            now = w._last
+            for i in range(10):
+                for pt, size in [(inside, (W, H)), (outside, (CW, CH))]:
+                    cursor.pos.return_value = pt
+                    for frame in range(60):
+                        now += .016
+                        clock.return_value = now
+                        w.tick()
+                    self.assertEqual((w.box().width(), w.box().height()), size)
+                self.assertEqual(w.box().translated(w.pos()), original)
+        self.assertFalse(w.config.exists())
+
+    def test_hit_targets_and_press_cancel(self):
+        self.click((CW - 24, CH // 2))
+        self.w.spring.snap(1)
+        for key in ["prev", "toggle", "next", "mute", "pin"]:
+            self.click(BUTTONS[key][:2])
+        self.assertTrue(self.w.hover.pinned)
+        self.send(QEvent.Type.MouseButtonPress, BUTTONS["toggle"][:2])
+        self.send(QEvent.Type.MouseButtonRelease, BUTTONS["next"][:2])
+        self.assertEqual(self.bridge.commands, [("toggle",), ("prev",), ("toggle",),
+                                               ("next",), ("mute",)])
+
+    def test_slider_capture_clamp_and_seek(self):
+        self.w.spring.snap(1)
+        before = self.w.anchor
+        self.send(QEvent.Type.MouseButtonPress, (125, 193))
+        self.assertEqual(self.bridge.volume_hold, self.bridge.sound.token)
+        self.send(QEvent.Type.MouseMove, (430, 250))
+        self.send(QEvent.Type.MouseButtonRelease, (430, 250))
+        self.assertEqual(self.bridge.volume_hold, ())
+        self.assertEqual(self.bridge.commands[-1], ("volume", 1.0))
+        self.assertEqual(self.w.anchor, before)
+        self.click((189, 104))
+        self.assertEqual(self.bridge.commands[-1], ("seek", .5))
+        self.assertIsNone(self.w.down_at)
+
+    def test_drag_persists_compact_center(self):
+        self.w.spring.snap(1)
+        start = self.w.anchor
+        self.send(QEvent.Type.MouseButtonPress, (105, 50))
+        self.send(QEvent.Type.MouseMove, (151, 92))
+        self.send(QEvent.Type.MouseButtonRelease, (105, 50))
+        cfg = read_config(self.w.config)
+        self.assertEqual((cfg["cx"], cfg["y"]), (start.x() + 46, start.y() + 42))
+        self.assertEqual(self.bridge.commands, [])
+
+    def test_transparency_live_and_persisted(self):
+        self.w.spring.snap(1)
+        for percent in (0, 37, 85, 100):
+            self.w.transparency.setValue(percent)
+            self.assertEqual(self.w.percent.text(), f"{percent}%")
+            self.assertAlmostEqual(self.w.skin.opacity, 1-percent/100)
+            im = self.w.grab().toImage()
+            color = im.pixelColor(50, 140)
+            self.assertLessEqual(abs(color.alpha()/255 - (1-percent/100)), .04)
+        self.w.transparency.setValue(42)
+        self.w.save()
+        reopened = Island(self.bridge, self.w.config, use_tray=False)
+        self.assertEqual(reopened.transparency.value(), 42)
+        reopened.shutdown()
+        reopened.close()
+
+    def test_wrong_target_cancels_drag(self):
+        self.w.spring.snap(1)
+        self.send(QEvent.Type.MouseButtonPress, (210, 193))
+        count = len(self.bridge.commands)
+        self.bridge.sound = replace(self.bridge.sound, token=("mixer", 17), route="mixer")
+        self.w.tick()
+        self.assertEqual(self.bridge.volume_hold, ())
+        self.send(QEvent.Type.MouseMove, (310, 193))
+        self.send(QEvent.Type.MouseButtonRelease, (310, 193))
+        self.assertEqual(len(self.bridge.commands), count)
+        self.assertIsNone(self.w.skin.volume_preview)
+
+    def test_accidental_click_limit_and_unavailable(self):
+        self.w.spring.snap(1)
+        self.click((310, 193))
+        self.assertAlmostEqual(self.bridge.commands[-1][1], .70)
+        self.bridge.sound = Sound()
+        self.w.tick()
+        self.bridge.commands.clear()
+        self.click((215, 193))
+        self.click(BUTTONS["mute"][:2])
+        self.assertEqual(self.bridge.commands, [])
+
+    def test_native_like_and_distinct_local_flow(self):
+        self.w.spring.snap(1)
+        self.bridge.sound = replace(self.bridge.sound, heart="add", service="Яндекс Музыка")
+        self.w.tick()
+        self.click(BUTTONS["like"][:2])
+        self.assertEqual(self.bridge.commands, [("like",)])
+        self.assertFalse(self.w.favorites_path.exists())
+        self.bridge.sound = Sound()
+        self.w.tick()
+        self.click(BUTTONS["like"][:2])
+        self.assertEqual(len(read_config(self.w.favorites_path)), 1)
+        self.assertIn("только на этом ПК", self.w.skin.notice)
+        self.click(BUTTONS["like"][:2])
+        self.assertFalse(read_config(self.w.favorites_path))
+
+    def test_yandex_click_before_discovery_never_creates_a_local_favorite(self):
+        self.w.spring.snap(1)
+        self.bridge.track = replace(self.bridge.track, app_id="ru.yandex.desktop-music")
+        self.bridge.sound = Sound()
+        self.w.tick()
+        self.w.spring.snap(1)
+        self.send(QEvent.Type.MouseButtonPress, BUTTONS["like"][:2])
+        self.bridge.sound = Sound(key=self.bridge.track.key, token=("mixer", 1))
+        self.w.tick()
+        self.w.spring.snap(1)
+        self.send(QEvent.Type.MouseButtonRelease, BUTTONS["like"][:2])
+        self.assertEqual(self.bridge.commands, [("like",)])
+        self.assertFalse(self.w.favorites_path.exists())
+
+    def test_empty_and_long_track_paint(self):
+        for track in [Track(), Track("other", "Длинное название " * 20,
+                                     "Исполнитель", b"broken")]:
+            self.bridge.track = track
+            self.w.tick()
+            for f in (0, .25, .6, 1, 1.02):
+                self.w.spring.snap(f)
+                im = self.w.grab().toImage()
+                self.assertTrue(im.hasAlphaChannel())
+                self.assertEqual(im.pixelColor(0, 0).alpha(), 0)
+                c = self.w.box().center().toPoint()
+                self.assertGreater(im.pixelColor(c).alpha(), 150)
+
+
+class BridgeTest(unittest.TestCase):
+    def test_windows_single_instance(self):
+        name = "Local\\island-test-" + str(os.getpid())
+        handle = instance_event(name)
+        try:
+            self.assertTrue(handle)
+            self.assertIsNone(instance_event(name))
+            self.assertEqual(ctypes.windll.kernel32.WaitForSingleObject(
+                wintypes.HANDLE(handle), 0), 0)
+        finally:
+            ctypes.windll.kernel32.CloseHandle(wintypes.HANDLE(handle))
+
+    def test_numeric_status_timeline_and_transport(self):
+        bridge = object.__new__(MediaBridge)
+        bridge.track, bridge._timeline_key = Track(), None
+        props = SimpleNamespace(title="Море", artist="Группа", thumbnail=None)
+        controls = SimpleNamespace(is_play_pause_toggle_enabled=True,
+                                   is_previous_enabled=True, is_next_enabled=True,
+                                   is_playback_position_enabled=True)
+        info = SimpleNamespace(playback_status=Status.PLAYING, controls=controls, playback_rate=1)
+        timeline = SimpleNamespace(start_time=timedelta(seconds=10), end_time=timedelta(seconds=210),
+                                   position=timedelta(seconds=50),
+                                   last_updated_time=datetime.now(timezone.utc))
+        session = SimpleNamespace(source_app_user_model_id="test-player",
+                                  try_get_media_properties_async=AsyncMock(return_value=props),
+                                  get_playback_info=lambda: info,
+                                  get_timeline_properties=lambda: timeline,
+                                  try_toggle_play_pause_async=AsyncMock(),
+                                  try_change_playback_position_async=AsyncMock())
+        bridge._manager = SimpleNamespace(get_current_session=lambda: session)
+        bridge.track = asyncio.run(bridge._snapshot(session))
+        self.assertTrue(bridge.track.playing)
+        self.assertAlmostEqual(bridge.track.elapsed(bridge.track.stamp + 2), 42, delta=.3)
+        asyncio.run(bridge._transport("seek", .25, bridge.track))
+        session.try_change_playback_position_async.assert_awaited_once_with(600_000_000)
+        asyncio.run(bridge._transport("toggle", None, bridge.track))
+        session.try_toggle_play_pause_async.assert_awaited_once()
+        info.playback_status = Status.PAUSED
+        paused = asyncio.run(bridge._snapshot(session))
+        self.assertFalse(paused.playing)
+        self.assertEqual(paused.elapsed(paused.stamp + 30), 40)
+
+
+if __name__ == "__main__":
+    unittest.main()
