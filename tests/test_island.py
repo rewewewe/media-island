@@ -181,6 +181,57 @@ class WidgetTest(unittest.TestCase):
         self.assertEqual(self.bridge.commands[-1], ("seek", .5))
         self.assertIsNone(self.w.down_at)
 
+    def test_selector_is_available_without_a_slider_and_persists(self):
+        self.bridge.sound = Sound()
+        self.w.tick()
+        self.w.spring.snap(1)
+        self.click((78, 193))
+        self.assertTrue(self.w.volume_menu.isVisible())
+        self.assertEqual(len(self.w.volume_menu.actions()), 3)
+        self.w.volume_menu.choices["mixer"].trigger()
+        self.w.volume_menu.close()
+        self.assertEqual(self.bridge.volume_mode, "mixer")
+        self.assertEqual(self.w.skin.volume_mode, "mixer")
+        self.assertEqual(read_config(self.w.config)["volume_mode"], "mixer")
+        self.assertFalse(self.w.skin.sound.available)
+        self.assertFalse(self.bridge.commands)
+        reopened = Island(self.bridge, self.w.config, use_tray=False)
+        self.assertTrue(reopened.volume_menu.choices["mixer"].isChecked())
+        reopened.volume_menu.choices["system"].trigger()
+        self.assertEqual(read_config(self.w.config)["volume_mode"], "system")
+        self.assertFalse(self.bridge.commands)
+        reopened.shutdown()
+        reopened.close()
+
+    def test_bad_preference_uses_player(self):
+        self.w.config.write_text('{"volume_mode":"auto"}', encoding="utf-8")
+        reopened = Island(self.bridge, self.w.config, use_tray=False)
+        self.assertTrue(reopened.volume_menu.choices["player"].isChecked())
+        self.assertEqual(self.bridge.volume_mode, "player")
+        reopened.shutdown()
+        reopened.close()
+
+    def test_tray_action_reflects_startup_and_rolls_back_on_error(self):
+        self.assertIn(self.w.autostart, self.w.menu.actions())
+        self.assertTrue(self.w.autostart.isCheckable())
+        with patch("island.startup.enabled", return_value=False) as read, \
+                patch("island.startup.set_enabled") as write:
+            self.w.refresh_autostart()
+            self.assertFalse(self.w.autostart.isChecked())
+            read.return_value = True
+            self.w.autostart.trigger()
+            write.assert_called_once_with(True)
+            self.assertTrue(self.w.autostart.isChecked())
+            write.side_effect = PermissionError()
+            self.w.autostart.trigger()
+            self.assertTrue(self.w.autostart.isChecked())
+            self.assertIn("автозапуск", self.w.skin.notice)
+            write.side_effect = None
+            read.return_value = False
+            self.w.autostart.trigger()
+            write.assert_called_with(False)
+            self.assertFalse(self.w.autostart.isChecked())
+
     def test_drag_persists_compact_center(self):
         self.w.spring.snap(1)
         start = self.w.anchor

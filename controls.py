@@ -1,4 +1,4 @@
-"""Per-player sound and library integration. There is no system volume route."""
+"""Manual audio target selection and player library integration."""
 from contextlib import suppress
 from dataclasses import dataclass
 import logging
@@ -11,6 +11,7 @@ from pycaw.pycaw import AudioUtilities, IAudioMeterInformation
 from player_ui import PlayerUI, MUSIC, YANDEX, players_for, is_yandex, norm, single, invoke_button
 
 PLAYER_RETRY = 1.5
+VOLUME_MODES = ("player", "mixer", "system")
 
 
 @dataclass(frozen=True)
@@ -65,6 +66,29 @@ class Mixer:
         self.volume.SetMute(not self.volume.GetMute(), None)
 
 
+class SystemVolume:
+    """One explicitly selected playback endpoint. Never follows a drag to a new device."""
+    def __init__(self):
+        self.device = AudioUtilities.GetSpeakers()
+        self.id = self.device.id
+        self.volume = self.device.EndpointVolume
+
+    def read(self):
+        return self.volume.GetMasterVolumeLevelScalar(), bool(self.volume.GetMute()), True
+
+    def _verify_output(self):
+        if AudioUtilities.GetSpeakers().id != self.id:
+            raise RuntimeError("Default playback device changed")
+
+    def adjust(self, value):
+        self._verify_output()
+        self.volume.SetMasterVolumeLevelScalar(max(0.0, min(1.0, value)), None)
+
+    def toggle_mute(self):
+        self._verify_output()
+        self.volume.SetMute(not self.volume.GetMute(), None)
+
+
 class PlayerControls:
     """All COM objects stay on this worker. Requests are bound to a specific track
     and volume control. On a change of destination, discard pending writes.
@@ -79,7 +103,7 @@ class PlayerControls:
         self._last_view = 0
         self.ui = None
         self._key = None
-        self._panel = self._mixer = None
+        self._panel = self._mixer = self._system = None
         self._due = 0
         self._message = ""
         self._until = 0
@@ -130,20 +154,23 @@ class PlayerControls:
             except Exception:
                 logging.debug("Player controls unavailable", exc_info=True)
                 self.bridge.sound = Sound()
-                self._panel = self._mixer = None
+                self._panel = self._mixer = self._system = None
                 self._due = time.monotonic() + 1
             self._wake.wait(.04 if self.bridge.visible and self.bridge.track.playing
                             else .15 if self.bridge.visible else .6)
-        self._panel = self._mixer = self.ui = None
+        self._panel = self._mixer = self._system = self.ui = None
 
     def _refresh(self, track, opened):
-        self._mixer = self._panel = None
+        self._mixer = self._panel = self._system = None
+        if opened and self.bridge.volume_mode == "system":
+            with suppress(Exception):
+                self._system = SystemVolume()
         if players_for(track.app_id) & MUSIC:
             with suppress(Exception):
                 session = session_for(track.app_id, AudioUtilities.GetAllSessions())
                 if session:
                     self._mixer = Mixer(session)
-        if opened:
+        if opened and track.app_id:
             with suppress(Exception):
                 if self.ui is None:
                     self.ui = PlayerUI()
@@ -165,25 +192,28 @@ class PlayerControls:
             any(name in ("volume", "mute") and request[2].token == current.token
                 for name, request in actions.items()))
 
-    def _route(self, held):
+    def _route(self):
+        mode = self.bridge.volume_mode
         previous = self.bridge.sound.token
 
         def token(kind, identity):
-            # A request queued before player -> mixer -> player must not be
-            # replayed on the new binding, even when the HWND is unchanged.
+            # Do not reuse stale writes after a selection or identity change.
             if previous[:2] == (kind, identity):
                 return previous
             return (kind, identity, object())
 
-        if self._panel and not self._bad_slider and not held:
+        if mode == "player" and self._panel and not self._bad_slider:
             try:
                 result = self._panel.read()
                 return self._panel, token("player", self._panel.hwnd), result
             except Exception:
                 self._reject_slider()
-        if self._mixer:
+        elif mode == "mixer" and self._mixer:
             with suppress(Exception):
                 return self._mixer, token("mixer", self._mixer.id), self._mixer.read()
+        elif mode == "system" and self._system:
+            with suppress(Exception):
+                return self._system, token("system", self._system.id), self._system.read()
         return None, (), (0.0, False, False)
 
     def _notice(self, text, duration=2.9):
@@ -256,7 +286,7 @@ class PlayerControls:
         view = self._view
         track = self.bridge.track
         now = time.monotonic()
-        if not self._current(track) or not track.app_id:
+        if not self._current(track) or (not track.app_id and self.bridge.volume_mode != "system"):
             self.bridge.sound = Sound()
             self._key, self._due = None, 0
             self._like_pending = None
@@ -277,6 +307,8 @@ class PlayerControls:
         if (opened != self._was_open or view != self._last_view or
                 (now >= self._due and not dragging_player)):
             self._was_open = opened
+            if view != self._last_view:
+                self._verify = None
             self._last_view = view
             self._refresh(track, opened)
         if not self._current(track):
@@ -296,8 +328,7 @@ class PlayerControls:
             self._verify = None
             self.bridge.sound = Sound(peak=peak, key=track.key)
             return
-        held = current.route == "mixer" and self._volume_busy(current, actions)
-        target, token, values = self._route(held)
+        target, token, values = self._route()
         if self._verify:
             due, previous, wanted, destination = self._verify
             if destination != token:
@@ -307,12 +338,13 @@ class PlayerControls:
                 if abs(values[0] - previous) < .004 and abs(values[0] - wanted) > .015:
                     self._reject_slider()
                     self._notice("Плеер не принял изменение", PLAYER_RETRY)
-                    target, token, values = self._route(held)
+                    target, token, values = self._route()
         for action, (created, value, snapshot) in actions.items():
             if (snapshot.key != track.key or not self._current(track) or view != self._view
                     or time.monotonic() - created > 1.2):
                 continue
-            if not target or snapshot.token != token or not snapshot.available:
+            if (not target or snapshot.token != token or not snapshot.available
+                    or snapshot.route != self.bridge.volume_mode or snapshot.route != token[0]):
                 continue
             try:
                 if action == "volume" and math.isfinite(value):
@@ -330,7 +362,7 @@ class PlayerControls:
                 self._notice("Громкость не изменилась", PLAYER_RETRY)
                 break
         if actions:
-            target, token, values = self._route(held)
+            target, token, values = self._route()
         volume, muted, can_mute = values
         if not self._current(track):
             self.bridge.sound = Sound()
@@ -346,11 +378,6 @@ class PlayerControls:
         elif self._confirmed:
             heart = "saved"
         with self._lock:
-            # A mixer drag can begin or finish while UI Automation is probing.
-            # Let its last queued value reach the original session first.
-            if (current.route == "mixer" and target and target is self._panel
-                    and self._volume_busy(current, self._pending)):
-                return
             if self._view == view and self._current(track):
                 self.bridge.sound = Sound(bool(token), volume, muted, peak,
                                           token[0] if token else "", track.key, token, can_mute,

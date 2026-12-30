@@ -14,10 +14,13 @@ from PySide6.QtWidgets import (QApplication, QMenu, QSystemTrayIcon, QWidget, QL
                                QVBoxLayout, QHBoxLayout, QSlider, QWidgetAction)
 
 from artwork import app_icon
+import startup
+from controls import VOLUME_MODES
+from volume_menu import VolumeMenu
 from media import MediaBridge, Sound, clamp
 from player_ui import is_yandex, YANDEX
 from motion import Hover, Spring
-from skin import CH, CW, H, MARGIN, SLIDERS, W, Skin, lerp
+from skin import CH, CW, H, MARGIN, MODE_BUTTON, SLIDERS, W, Skin, lerp
 
 APP = "Media Island"
 SERVER = r"Local\MediaIsland.Desktop.v2"
@@ -65,6 +68,9 @@ class Island(QWidget):
         self._tray = None
         self._quitting = False
         cfg = read_config(config)
+        mode = cfg.get("volume_mode")
+        self.skin.volume_mode = mode if mode in VOLUME_MODES else "player"
+        self.bridge.volume_mode = self.skin.volume_mode
         opacity = cfg.get("opacity", .91)
         self.skin.opacity = opacity if type(opacity) in (float, int) and 0 <= opacity <= 1 else .91
         self._save_timer = QTimer(self)
@@ -147,7 +153,8 @@ class Island(QWidget):
 
     def save(self):
         cfg = dict(cx=self.anchor.x(), y=self.anchor.y(),
-                   opacity=self.skin.opacity, reduced=self.skin.reduced)
+                   opacity=self.skin.opacity, reduced=self.skin.reduced,
+                   volume_mode=self.skin.volume_mode)
         try:
             self.config.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.config.with_suffix(".tmp")
@@ -168,6 +175,16 @@ class Island(QWidget):
         """)
         show = menu.addAction("Показать островок")
         show.triggered.connect(self.toggle_window)
+        self.autostart = menu.addAction("Запускать при входе в Windows")
+        self.autostart.setCheckable(True)
+        self.autostart.triggered.connect(self.set_autostart)
+        self.refresh_autostart()
+        self.volume_menu = VolumeMenu(self)
+        self.volume_menu.choices[self.skin.volume_mode].setChecked(True)
+        self.volume_menu.selected.connect(self.select_volume_mode)
+        self.volume_menu.aboutToHide.connect(self.volume_menu_closing)
+        menu.addMenu(self.volume_menu)
+        menu.addSeparator()
         pin = menu.addAction("Оставить раскрытым")
         pin.setCheckable(True)
         pin.triggered.connect(self.toggle_pin)
@@ -218,8 +235,56 @@ class Island(QWidget):
             show.setText("Скрыть в трей" if self.isVisible() else "Показать островок")
             show.setEnabled(bool(self._tray))
             pin.setChecked(self.hover.pinned)
+            self.refresh_autostart()
         menu.aboutToShow.connect(prepare)
         return menu
+
+    def refresh_autostart(self):
+        try:
+            self.autostart.setChecked(startup.enabled())
+            self.autostart.setEnabled(True)
+        except OSError:
+            self.autostart.setEnabled(False)
+
+    def set_autostart(self, on):
+        try:
+            startup.set_enabled(on)
+        except OSError:
+            message = "Не удалось изменить автозапуск"
+            if self._tray:
+                self._tray.showMessage(APP, message)
+            self.skin.notice = message
+            self._notice_until = time.monotonic() + 3
+        self.refresh_autostart()
+
+    def select_volume_mode(self, mode):
+        if mode not in VOLUME_MODES or mode == self.skin.volume_mode:
+            return
+        self.skin.volume_mode = mode
+        self.volume_menu.choices[mode].setChecked(True)
+        self.bridge.volume_hold = ()
+        self.bridge.volume_mode = mode
+        # Do not let a click or wheel event reuse the old value during discovery.
+        self.skin.sound = Sound(key=self.skin.track.key)
+        self.skin.volume_preview = None
+        self.vol_until = 0
+        self.down_at = None
+        self.skin.pressed = ""
+        self.save()
+        self.update()
+
+    def show_volume_menu(self):
+        pos = self.mapToGlobal((self.box().topLeft() + MODE_BUTTON.bottomLeft()).toPoint())
+        hint = self.volume_menu.sizeHint()
+        area = self.screen().availableGeometry()
+        x = int(clamp(pos.x(), area.left(), area.right() + 1 - hint.width()))
+        y = pos.y() + 6
+        if y + hint.height() > area.bottom() + 1:
+            y = int(pos.y() - MODE_BUTTON.height() - hint.height() - 6)
+        self.volume_menu.popup(QPoint(x, max(y, area.top())))
+
+    def volume_menu_closing(self):
+        self.hover.since = time.monotonic()
 
     def toggle_pin(self):
         self.hover.pinned = not self.hover.pinned
@@ -335,6 +400,7 @@ class Island(QWidget):
 
     def shutdown(self):
         self._quitting = True
+        self.volume_menu.close()
         if self._save_timer.isActive():
             self._save_timer.stop()
             self.save()
@@ -425,6 +491,8 @@ class Island(QWidget):
                 else:
                     self.hover.expanded = True
                     self.hover.blocked = False
+            elif key == "mode":
+                self.show_volume_menu()
             elif key == "pin":
                 self.toggle_pin()
             elif key == "hide":
@@ -487,7 +555,7 @@ class Island(QWidget):
         dt, self._last = min(.1, now - self._last), now
         cursor = self.mapFromGlobal(QCursor.pos())
         inside = self.inside(cursor)
-        held = self.down_at is not None or self.menu.isVisible()
+        held = self.down_at is not None or self.menu.isVisible() or self.volume_menu.isVisible()
         self.hover.sample(inside, held, now)
         self.bridge.expanded = self.hover.expanded
         s = self.skin
@@ -511,7 +579,7 @@ class Island(QWidget):
         if now > self.seek_until and s.pressed != "seek":
             s.seek_preview = None
         track, sound = self.bridge.track, self.bridge.sound
-        if sound.key != track.key:
+        if sound.key != track.key or (sound.available and sound.route != self.skin.volume_mode):
             sound = Sound()
         prior = (s.local_like, s.notice)
         if now >= self._notice_until or s.track.key != track.key:

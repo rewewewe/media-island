@@ -8,7 +8,7 @@ import threading
 import time
 
 import comtypes
-from controls import PlayerControls, Sound
+from controls import PlayerControls, Sound, VOLUME_MODES
 from player_ui import is_yandex, YANDEX
 from winsdk.windows.media.control import (
     GlobalSystemMediaTransportControlsSessionManager as SessionManager,
@@ -95,12 +95,26 @@ class MediaBridge:
         self._manager = None
         self.current_source = ""
         self._expanded = False
+        self._volume_mode = "player"
         self.volume_hold = ()
         self._art_due = 0
         self._timeline_key = None
         self.controls = PlayerControls(self)
         self._thread = threading.Thread(target=self._run, daemon=True, name="Media I/O")
         self._thread.start()
+
+    @property
+    def volume_mode(self):
+        return self._volume_mode
+
+    @volume_mode.setter
+    def volume_mode(self, mode):
+        if mode not in VOLUME_MODES:
+            raise ValueError("Invalid volume target")
+        if mode != self._volume_mode:
+            self._volume_mode = mode
+            self.volume_hold = ()
+            self.controls.view_changed()
 
     @property
     def expanded(self):

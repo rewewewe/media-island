@@ -183,6 +183,11 @@ class RecoveryTest(unittest.TestCase):
             self.bridge = MediaBridge()
         self.ctrl = self.bridge.controls
         self.clock = self.enterContext(patch("controls.time.monotonic", return_value=100.))
+        self.outputs = self.enterContext(patch("controls.AudioUtilities.GetSpeakers"))
+        self.endpoint = Mock()
+        self.endpoint.GetMasterVolumeLevelScalar.return_value = .18
+        self.endpoint.GetMute.return_value = False
+        self.outputs.return_value = NS(id="speakers", EndpointVolume=self.endpoint)
         self.sessions = self.enterContext(patch("controls.AudioUtilities.GetAllSessions"))
         self.ctrl.ui = Mock()
         self.panel = Mock(service="Spotify", hwnd=42)
@@ -216,7 +221,7 @@ class RecoveryTest(unittest.TestCase):
         fallback = self.step(volume=(.2, s))
         self.panel.adjust.assert_called_once_with(.2)
         self.level.SetMasterVolume.assert_not_called()
-        self.assertEqual(fallback.route, "mixer")
+        self.assertFalse(fallback.available)
         self.bridge.current_source = "Discord.exe"
         self.assertFalse(self.step(mute=(None, fallback)).available)
         self.level.SetMute.assert_not_called()
@@ -224,10 +229,10 @@ class RecoveryTest(unittest.TestCase):
     def test_spotify_failed_write_recovers_same_song_and_window(self):
         original = self.step()
         self.panel.adjust.side_effect = ValueError()
-        self.assertEqual(self.step(volume=(.2, original)).route, "mixer")
+        self.assertFalse(self.step(volume=(.2, original)).available)
         self.panel.adjust.side_effect = None
         self.panel.read.return_value = (.22, False, True)
-        self.assertEqual(self.step(.1).route, "mixer")
+        self.assertFalse(self.step(.1).available)
         self.ctrl.ui.find.assert_called_once()
         recovered = self.step(PLAYER_RETRY)
         self.assertEqual((recovered.route, recovered.volume), ("player", .22))
@@ -243,7 +248,8 @@ class RecoveryTest(unittest.TestCase):
         self.panel.service = "Яндекс Музыка"
         self.step(volume=(.2, self.step()))
         fallback = self.step(.45)
-        self.assertEqual((fallback.route, fallback.volume), ("mixer", .84))
+        self.assertFalse(fallback.available)
+        self.assertEqual(self.bridge.volume_mode, "player")
         self.ctrl.send("volume", .7, fallback)
         # Complete a close/open cycle between worker ticks.
         self.bridge.expanded = False
@@ -259,7 +265,7 @@ class RecoveryTest(unittest.TestCase):
 
     def test_read_failure_compact_meter_only_then_reopen(self):
         self.panel.read.side_effect = ValueError()
-        self.assertEqual(self.step().route, "mixer")
+        self.assertFalse(self.step().available)
         self.panel.read.side_effect = None
         self.assertEqual(self.step(PLAYER_RETRY).route, "player")
         self.bridge.expanded = False
@@ -270,38 +276,93 @@ class RecoveryTest(unittest.TestCase):
         self.panel.adjust.assert_not_called()
         self.level.SetMasterVolume.assert_not_called()
 
-    def test_mixer_drag_defers_recovery_and_never_copies_level(self):
+    def test_mixer_persists_when_player_becomes_available(self):
+        self.bridge.volume_mode = "mixer"
         self.ctrl.ui.find.return_value = None
-        fallback = self.step()
-        self.assertEqual(fallback.route, "mixer")
-        self.bridge.volume_hold = fallback.token
+        mixer = self.step()
+        self.assertEqual(mixer.route, "mixer")
+        self.bridge.volume_hold = mixer.token
         self.ctrl.ui.find.return_value = self.panel
-        self.assertEqual(self.step(PLAYER_RETRY).token, fallback.token)
+        self.assertEqual(self.step(PLAYER_RETRY).token, mixer.token)
         self.bridge.volume_hold = ()
-        final = self.step(volume=(.59, fallback))
-        self.assertEqual(final.token, fallback.token)
-        self.assertEqual(self.step().route, "player")
-        self.assertEqual(self.bridge.sound.volume, .31)
+        final = self.step(volume=(.59, mixer))
+        self.assertEqual(final.token, mixer.token)
+        self.assertEqual(self.step(5).route, "mixer")
         self.panel.adjust.assert_not_called()
         self.level.SetMasterVolume.assert_called_once_with(.59, None)
+        self.outputs.assert_not_called()
 
-    def test_release_while_recovery_is_reading_the_player(self):
-        self.ctrl.ui.find.return_value = None
-        fallback = self.step()
-        self.ctrl.ui.find.return_value = self.panel
-
-        def finish_drag():
-            self.ctrl.send("volume", .42, fallback)
-            return .31, False, True
-
-        self.panel.read.side_effect = finish_drag
-        self.assertEqual(self.step(PLAYER_RETRY).token, fallback.token)
-        self.panel.read.side_effect = None
-        actions, self.ctrl._pending = self.ctrl._pending, {}
-        self.ctrl._step(actions)
-        self.level.SetMasterVolume.assert_called_once_with(.42, None)
-        self.assertEqual(self.step().route, "player")
+    def test_no_session_no_volume_even_with_functional_panel(self):
+        self.bridge.volume_mode = "mixer"
+        self.sessions.return_value = []
+        self.assertFalse(self.step().available)
+        self.sessions.return_value = [session("Spotify.exe"), session("Spotify.exe")]
+        self.assertFalse(self.step(5).available)
         self.panel.adjust.assert_not_called()
+        self.outputs.assert_not_called()
+
+    def test_manual_switch_cancels_pending_writes_and_preview(self):
+        player = self.step()
+        self.assertEqual(self.bridge.volume_mode, "player")
+        self.ctrl.send("volume", .99, player)
+        self.ctrl.send("mute", None, player)
+        self.bridge.volume_hold = player.token
+        self.bridge.volume_mode = "mixer"
+        self.assertFalse(self.ctrl._pending)
+        self.assertFalse(self.bridge.volume_hold)
+        self.assertFalse(self.bridge.sound.available)
+        mixer = self.step(volume=(.98, player))
+        self.assertEqual((mixer.route, mixer.volume), ("mixer", .84))
+        self.bridge.volume_mode = "system"
+        system = self.step(volume=(.98, mixer), mute=(None, mixer))
+        self.assertEqual((system.route, system.volume), ("system", .18))
+        self.bridge.volume_mode = "player"
+        again = self.step(volume=(.99, player))
+        self.assertNotEqual(again.token, player.token)
+        self.assertEqual(again.volume, .31)
+        self.endpoint.SetMasterVolumeLevelScalar.assert_not_called()
+        self.endpoint.SetMute.assert_not_called()
+        self.level.SetMasterVolume.assert_not_called()
+        self.panel.adjust.assert_not_called()
+
+    def test_system_requires_explicit_selection_and_output_identity(self):
+        self.step()
+        self.outputs.assert_not_called()
+        with self.assertRaises(ValueError):
+            self.bridge.volume_mode = "auto"
+        self.bridge.volume_mode = "system"
+        sound = self.step()
+        self.step(volume=(.17, sound), mute=(None, sound))
+        self.endpoint.SetMasterVolumeLevelScalar.assert_called_once_with(.17, None)
+        self.endpoint.SetMute.assert_called_once_with(True, None)
+        self.outputs.return_value = NS(id="headphones", EndpointVolume=Mock())
+        self.step(volume=(.95, sound))
+        self.endpoint.SetMasterVolumeLevelScalar.assert_called_once()
+        self.outputs.return_value.EndpointVolume.SetMasterVolumeLevelScalar.assert_not_called()
+        self.panel.adjust.assert_not_called()
+        self.level.SetMasterVolume.assert_not_called()
+
+    def test_system_without_track_and_disconnected_device(self):
+        self.bridge.track = Track()
+        self.bridge.current_source = ""
+        self.assertFalse(self.step().available)
+        self.bridge.volume_mode = "system"
+        self.assertEqual(self.step().route, "system")
+        self.outputs.side_effect = OSError("Unplugged")
+        self.assertFalse(self.step(5).available)
+        self.outputs.side_effect = None
+        self.assertEqual(self.step(5).route, "system")
+        self.endpoint.SetMasterVolumeLevelScalar.assert_not_called()
+
+    def test_selection_during_scan_disables_stale_actions(self):
+        def switch(track):
+            self.bridge.volume_mode = "system"
+            return self.panel
+        self.ctrl.ui.find.side_effect = switch
+        self.assertFalse(self.step().available)
+        self.ctrl.ui.find.side_effect = None
+        self.assertEqual(self.step().route, "system")
+        self.endpoint.SetMasterVolumeLevelScalar.assert_not_called()
 
     def test_active_player_drag_does_not_rediscover_until_release(self):
         original = self.step()
@@ -313,7 +374,7 @@ class RecoveryTest(unittest.TestCase):
         self.bridge.volume_hold = ()
         self.assertEqual(self.step(volume=(.14, original)).token, original.token)
         self.panel.adjust.assert_called_with(.14)
-        self.assertEqual(self.step().route, "mixer")
+        self.assertFalse(self.step().available)
         self.level.SetMasterVolume.assert_not_called()
 
     def test_reopen_during_discovery_discards_old_result(self):
@@ -332,6 +393,7 @@ class RecoveryTest(unittest.TestCase):
         self.select("Y.Music.exe")
         self.panel.service = YANDEX
         self.panel.read.side_effect = ValueError()
+        self.bridge.volume_mode = "mixer"
         first = self.step()
         self.assertEqual(first.route, "mixer")
         self.assertEqual(self.step(like=(None, first)).heart, "pending")

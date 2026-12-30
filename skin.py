@@ -5,7 +5,7 @@ from PySide6.QtGui import (
     QBrush, QColor, QFontMetricsF, QLinearGradient, QPainter, QPainterPath,
     QPen, QRadialGradient,
 )
-from artwork import cover_and_color, font, glyph, mix, tint
+from artwork import cover_and_color, font, glyph, mix, stroke, tint
 from media import Track, Sound, app_name, clamp
 from player_ui import is_yandex, YANDEX
 from motion import Spring, marquee_offset
@@ -19,7 +19,9 @@ BUTTONS = {
     "next": (255, 148, 23), "hide": (346, 148, 18), "mute": (31, 193, 16),
 }
 COMPACT_PLAY = (CW - 24, CH / 2, 19)
-SLIDERS = {"volume": (106, 311, 193), "seek": (66, W - 66, 104)}
+MODE_LABELS = {"player": "Плеер", "mixer": "Микшер", "system": "Windows"}
+MODE_BUTTON = QRectF(48, 181, 73, 24)
+SLIDERS = {"volume": (130, 311, 193), "seek": (66, W - 66, 104)}
 WHITE = QColor("#fdfcff")
 SUB = QColor("#c6c5ce")
 CENTER = Qt.AlignmentFlag.AlignCenter
@@ -87,7 +89,8 @@ class Skin:
         self.pinned = False
         self.local_like = False
         self.notice = ""
-        self.movement = {k: Spring() for k in (*BUTTONS, *SLIDERS)}
+        self.volume_mode = "player"
+        self.movement = {k: Spring() for k in (*BUTTONS, *SLIDERS, "mode")}
         self.hover = {k: Spring() for k in self.movement}
         self.energy = 0
         self.phase = 0
@@ -133,6 +136,8 @@ class Skin:
         elif t > .9:
             x -= (W - CW) * (t - 1) / 2
             y -= (H - CH) * (t - 1) / 2
+            if MODE_BUTTON.contains(QPointF(x, y)):
+                return "mode"
             for key, (cx, cy, r) in BUTTONS.items():
                 if math.hypot(x - cx, y - cy) <= r:
                     return key if self.enabled(key) else "disabled"
@@ -301,13 +306,24 @@ class Skin:
         for name in BUTTONS:
             self._button(p, name, accent)
         volume = self.sound.volume if self.volume_preview is None else self.volume_preview
-        color = tint(accent, 95) if self.sound.muted else accent
+        system = self.volume_mode == "system"
+        color = QColor("#ffc477") if system else accent
+        mode_color = color if system else WHITE
+        hover = clamp(self.hover["mode"].value)
+        p.save()
+        p.translate(MODE_BUTTON.center())
+        scale = 1 if self.reduced else 1 + .025 * hover - .07 * self.movement["mode"].value
+        p.scale(scale, scale)
+        rounded(p, QRectF(-36.5, -12, 73, 24), 12, tint(mode_color, (42 if system else 26) + hover * 22))
+        field(p, -33, -.6, 53, MODE_LABELS[self.volume_mode], font(11, True), mode_color, CENTER)
+        p.setPen(stroke(mode_color, 1.5))
+        p.drawLine(21, -1, 24, 2)
+        p.drawLine(24, 2, 27, -1)
+        p.restore()
         if self.sound.available:
-            route = "Плеер" if self.sound.route == "player" else "Микшер"
-            field(p, 46, 192, 52, route, font(11, True), SUB, CENTER)
-            self._slider(p, "volume", volume, color)
+            self._slider(p, "volume", volume, tint(color, 95) if self.sound.muted else color)
         else:
-            field(p, 54, 192, 258, "Громкость плеера недоступна", font(12), SUB, CENTER)
+            field(p, 130, 192, 182, "Сейчас недоступно", font(12), SUB, CENTER)
         value = f"{round(volume * 100)}%" if self.sound.available else "—"
         field(p, 315, 192, 41, value, font(12, True), SUB, RIGHT)
 
