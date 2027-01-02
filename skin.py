@@ -3,7 +3,7 @@ import math
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import (
     QBrush, QColor, QFontMetricsF, QLinearGradient, QPainter, QPainterPath,
-    QPen, QRadialGradient,
+    QPen, QRadialGradient, QImage,
 )
 from artwork import cover_and_color, font, glyph, mix, stroke, tint
 from media import Track, Sound, app_name, clamp
@@ -11,6 +11,7 @@ from player_ui import is_yandex, YANDEX
 from motion import Spring, marquee_offset
 
 CW, CH = 238, 46
+LINE_W, LINE_H = 112, 5
 W, H = 378, 220
 MARGIN = 18
 BUTTONS = {
@@ -76,7 +77,7 @@ def field(p, x, y, width, text, f, color, align=LEFT, scroll=None):
     p.restore()
 
 
-def surface(p, b, r, accent, f, opacity):
+def surface(p, b, r, accent, f, opacity, backdrop=None):
     # A soft edge outside, followed by two low-alpha lighting layers inside.
     p.save()
     outer = QPainterPath()
@@ -91,8 +92,15 @@ def surface(p, b, r, accent, f, opacity):
     base = QLinearGradient(0, 0, b.width() * .3, b.height())
     # A nonzero alpha keeps the entire hit area at 100% transparency.
     alpha = max(1, opacity * 255)
-    base.setColorAt(0, tint("#18181f", alpha))
-    base.setColorAt(1, tint("#08080d", alpha))
+    top, bottom = QColor("#18181f"), QColor("#08080d")
+    if backdrop is not None:
+        # Keep the text legible even when the desktop is pure white.
+        top = mix(top, backdrop, .27)
+        bottom = mix(bottom, backdrop, .16)
+        if opacity > .25:
+            alpha += (255 - alpha) * backdrop.lightnessF() * .58
+    base.setColorAt(0, tint(top, alpha))
+    base.setColorAt(1, tint(bottom, alpha))
     rounded(p, b, r, base)
     light = QRadialGradient(35, 2, 170 + 145 * f)
     light.setColorAt(0, tint(accent, (45 + f * 17) * opacity))
@@ -117,6 +125,7 @@ class Skin:
         self.appear_at = 0.0
         self.expanded_at = 0.0
         self.opacity = 0.91
+        self.backdrop = None
         self.hot = self.pressed = ""
         self.pinned = False
         self.local_like = False
@@ -178,7 +187,64 @@ class Skin:
                     return key if self.enabled(key) else "disabled"
         return "body"
 
-    def paint(self, p, box, t, now):
+    def music_color(self):
+        return mix(self.old_accent, self.accent, smooth(self.fade))
+
+    def tint_background(self, color, dt):
+        if color is None or self.backdrop is None or self.reduced:
+            changed = color != self.backdrop
+            self.backdrop = color
+            return changed
+        if self.backdrop.rgb() == color.rgb():
+            return False
+        delta = max(abs(a - b) for a, b in zip(self.backdrop.getRgb(), color.getRgb()))
+        self.backdrop = color if delta < 3 else mix(self.backdrop, color, 1 - math.exp(-7 * dt))
+        return True
+
+    def paint_folded(self, p, box, t, now, mode):
+        # Grow the glass first, then reveal controls without stretching text.
+        f = clamp(t)
+        if mode == "edge" and f <= .001:
+            return
+        p.save()
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if f > .001 and f < 1:
+            radius = min(box.height() * .5, 32)
+            p.save()
+            p.translate(box.topLeft())
+            surface(p, QRectF(0, 0, box.width(), box.height()), radius,
+                    self.music_color(), f, self.opacity * smooth(f / .4), self.backdrop)
+            p.restore()
+        if f < .35 and mode == "line":
+            p.setOpacity(1 - smooth(f / .35))
+            line = QRectF(box.center().x() - LINE_W / 2, box.top(), LINE_W, LINE_H)
+            rounded(p, line.adjusted(-1, -1, 1, 1), 3.5, QColor(0, 0, 8, 145))
+            gradient = QLinearGradient(line.topLeft(), line.topRight())
+            accent = self.music_color()
+            gradient.setColorAt(0, accent)
+            gradient.setColorAt(.5, mix(accent, WHITE, .48))
+            gradient.setColorAt(1, accent)
+            rounded(p, line, LINE_H / 2, gradient)
+        if f >= 1:
+            p.translate(box.center())
+            p.scale(box.width() / W, box.height() / H)
+            self.paint(p, QRectF(-W / 2, -H / 2, W, H), 1, now)
+        elif f > .5:
+            layer = QImage(W, H, QImage.Format.Format_ARGB32_Premultiplied)
+            layer.fill(Qt.GlobalColor.transparent)
+            canvas = QPainter(layer)
+            try:
+                self.paint(canvas, QRectF(0, 0, W, H), 1, now, contents_only=True)
+            finally:
+                canvas.end()
+            mask = QPainterPath()
+            mask.addRoundedRect(box, 32, 32)
+            p.setClipPath(mask)
+            p.setOpacity(smooth((f - .5) * 2))
+            p.drawImage(box.center() - QPointF(W / 2, H / 2), layer)
+        p.restore()
+
+    def paint(self, p, box, t, now, contents_only=False):
         p.save()
         p.low_contrast = self.opacity < .55
         p.setRenderHints(QPainter.RenderHint.Antialiasing |
@@ -188,9 +254,10 @@ class Skin:
         w, h = box.width(), box.height()
         b = QRectF(0, 0, w, h)
         f = clamp(t)
-        accent = mix(self.old_accent, self.accent, smooth(self.fade))
+        accent = self.music_color()
         radius = lerp(CH / 2, 32, f)
-        surface(p, b, radius, accent, f, self.opacity)
+        if not contents_only:
+            surface(p, b, radius, accent, f, self.opacity, self.backdrop)
         clip = QPainterPath()
         clip.addRoundedRect(b, radius, radius)
         p.setClipPath(clip)

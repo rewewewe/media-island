@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, patch
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QSize, Qt
-from PySide6.QtGui import QMouseEvent
+from PySide6.QtGui import QColor, QMouseEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -24,6 +24,8 @@ from media import MediaBridge, Sound, Status, Track
 from motion import Hover, Spring, marquee_offset
 from skin import W, H, CW, CH, BUTTONS
 from popup import GAP, PAD, body_lines, placement
+from backdrop import strip
+from updates import Release
 
 
 class MotionTest(unittest.TestCase):
@@ -312,6 +314,119 @@ class WidgetTest(unittest.TestCase):
         self.send(QEvent.Type.MouseButtonRelease, BUTTONS["like"][:2])
         self.assertEqual(self.bridge.commands, [("like",)])
         self.assertFalse(self.w.favorites_path.exists())
+
+    def test_fold_styles_and_transparent_edge(self):
+        w = self.w
+        original = w.box().translated(w.pos())
+        w.fold_actions["line"].trigger()
+        self.assertEqual(w.box().height(), 5)
+        self.assertEqual(w.hit(w.box().center()), "body")
+        self.assertGreater(w.grab().toImage().pixelColor(w.box().center().toPoint()).alpha(), 180)
+        for mode in ("edge", "line"):
+            w.set_fold_mode(mode)
+            for f in (0, .1, .6, .99, 1, 1.02):
+                w.spring.snap(f)
+                self.assertTrue(w.grab().toImage().hasAlphaChannel())
+            w.spring.snap(1)
+            self.click(BUTTONS["next"][:2])
+            self.assertEqual(self.bridge.commands.pop(), ("next",))
+        w.set_fold_mode("edge")
+        w.spring.snap(0)
+        at = w.mapFromGlobal(QPoint(w.anchor.x(), w.edge_y))
+        self.assertEqual(w.hit(at), "")
+        self.assertTrue(w.hover_area(at))
+        self.assertFalse(w.hover_area(at + QPoint(0, 1)))
+        self.assertFalse(w.hover_area(at + QPoint(300, 0)))
+        self.assertEqual(w.grab().toImage().pixelColor(w.box().center().toPoint()).alpha(), 0)
+        self.assertEqual(read_config(w.config)["fold_mode"], "edge")
+        w.set_fold_mode("compact")
+        self.assertEqual(w.box().translated(w.pos()), original)
+
+    def test_edge_activation_open_and_return(self):
+        w = self.w
+        w.set_fold_mode("edge")
+        at = QPoint(w.anchor.x(), w.edge_y)
+        with patch("island.QCursor") as cursor, patch("island.time.monotonic") as clock:
+            now = w._last
+            for off, opened in ((1, False), (0, True), (3, True), (50, True), (350, False)):
+                cursor.pos.return_value = at + QPoint(0, off)
+                for _ in range(60):
+                    now += .016
+                    clock.return_value = now
+                    w.tick()
+                self.assertEqual(w.hover.expanded, opened)
+                self.assertEqual(w.spring.value, float(opened))
+        self.assertFalse(self.bridge.commands)
+
+    def test_notification_and_background_match_track(self):
+        w = self.w
+        w.adaptive_action.trigger()
+        with patch.object(w.backdrop, "poll", return_value=QColor("#5577aa")) as poll:
+            w.tick()
+            self.assertEqual(w.skin.backdrop, QColor("#5577aa"))
+            w.skin.accent = QColor("#88ffcc")
+            w.skin.fade = 1
+            w.sample_alert()
+            w.tick()
+            self.assertEqual(w.card.accent, w.skin.accent)
+            self.assertEqual(w.card.backdrop, w.skin.backdrop)
+            w.skin.accent = QColor("#ff89aa")
+            w.tick()
+            self.assertEqual(w.card.accent, w.skin.accent)
+            self.assertNotIn("5577aa", w.config.read_text())
+            w.adaptive_action.trigger()
+            poll.reset_mock()
+            w.tick()
+            poll.assert_not_called()
+            self.assertIsNone(w.card.backdrop)
+
+    def test_sampling_excludes_overlay_and_handles_negative_dpi_origin(self):
+        area = QRect(-1920, -180, 1920, 1080)
+        a, b = frames(on_screen(area.topLeft(), area), area)
+        for box in (a, b):
+            x, y, width = strip(box, area, 1.5)
+            self.assertGreaterEqual(x, area.left())
+            self.assertLessEqual(width, 320)
+            self.assertGreater(y, area.top() + box.height() * 1.5)
+
+    def test_check_menu_daily_notice_download_and_preferences(self):
+        w, panel = self.w, self.w.updates
+        self.assertIn(w.check_action, w.menu.actions())
+        with patch("update_ui.Transfer.start") as worker:
+            w.check_action.trigger()
+            self.assertTrue(panel.isVisible())
+            self.assertEqual(panel.mode, "checking")
+            worker.assert_called_once()
+            panel.job.result = "checked", None
+            panel.poll()
+            self.assertEqual(panel.mode, "current")
+            self.assertTrue(read_config(w.config)["last_update_check"])
+            panel.act()
+            panel.last = 0
+            panel.due()
+            self.assertTrue(panel.background)
+            panel.job.result = "checked", Release("1.8.0", 10, "a" * 64)
+            panel.poll()
+            with patch("island.accepts_banners", return_value=True):
+                w.tick()
+            self.assertTrue(w.update_card)
+            self.assertIn("1.8.0", w.card.alert.title)
+            w.card.activated.emit()
+            self.assertTrue(panel.isVisible())
+            self.assertEqual(panel.mode, "offer")
+            self.assertEqual(worker.call_count, 2)
+            panel.act()
+            self.assertEqual(worker.call_count, 3)
+            self.assertEqual(panel.mode, "loading")
+            panel.job.result = "saved", Path(self.tmp.name) / "update.zip"
+            panel.poll()
+            self.assertEqual(panel.mode, "saved")
+            panel.auto.setChecked(False)
+            self.assertFalse(read_config(w.config)["check_updates"])
+            panel.last = 0
+            panel.hide()
+            panel.due()
+            self.assertEqual(worker.call_count, 3)
 
     def test_explicit_exit_does_not_invoke_hide_to_tray(self):
         with patch("island.QApplication") as app:

@@ -6,6 +6,7 @@ build/
 dist/
 *.exe
 *.zip
+Updates/
 *.log
 .env*
 *.local

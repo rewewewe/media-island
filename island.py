@@ -13,23 +13,27 @@ if __name__ == "__main__" and sys.argv[1:] == ["--banner-guard"]:
     sys.exit(guard())
 
 from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer, QUrl
-from PySide6.QtGui import QDesktopServices, QCursor, QIcon, QPainter, QPainterPath
+from PySide6.QtGui import QActionGroup, QDesktopServices, QCursor, QIcon, QPainter, QPainterPath
 from PySide6.QtWidgets import (QApplication, QMenu, QSystemTrayIcon, QWidget, QLabel,
                                QVBoxLayout, QHBoxLayout, QSlider, QWidgetAction)
 
 from artwork import app_icon
+from backdrop import Backdrop
 import startup
 from banners import BannerGuard
 from popup import NotificationCard
-from alerts import Alert, BANNER_TIME, request_access, request_done
+from alerts import Alert, BANNER_TIME, accepts_banners, request_access, request_done
+from update_ui import UpdatePanel
 from controls import VOLUME_MODES
 from volume_menu import VolumeMenu
 from media import MediaBridge, Sound, clamp
 from player_ui import is_yandex, YANDEX
 from motion import Hover, Spring
-from skin import CH, CW, H, MARGIN, MODE_BUTTON, SLIDERS, W, Skin, lerp
+from skin import CH, CW, H, LINE_H, LINE_W, MARGIN, MODE_BUTTON, SLIDERS, W, Skin, lerp
 
 APP = "Media Island"
+FOLD_MODES = {"compact": "Мини-плеер", "line": "Тонкая полоска",
+              "edge": "Скрывать до наведения на верхний край"}
 SERVER = r"Local\MediaIsland.Desktop.v2"
 DATA = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Media Island"
 
@@ -75,6 +79,10 @@ class Island(QWidget):
         self._tray = None
         self._quitting = False
         cfg = read_config(config)
+        self.fold_mode = next((mode for mode in FOLD_MODES if cfg.get("fold_mode") == mode), "compact")
+        self.adaptive = cfg.get("adaptive_background") is True
+        self.backdrop = Backdrop()
+        self.open_until = 0
         self.feed = getattr(bridge, "alerts", None)
         self.notifications = cfg.get("notifications") is True
         self.private = cfg.get("private_notifications") is True
@@ -82,6 +90,12 @@ class Island(QWidget):
         self.guard = BannerGuard() if use_tray else None
         self.card = NotificationCard(self)
         self.card.dismissed.connect(self.dismiss_alert)
+        self.card.activated.connect(self.activate_card)
+        self.updates = UpdatePanel(cfg, use_tray)
+        self.updates.preferences.connect(self.save)
+        self.updates.available.connect(self.update_available)
+        self.pending_version = ""
+        self.update_card = False
         self.banner = Spring()
         self.banner_until = 0.0
         self._permission = None
@@ -144,7 +158,14 @@ class Island(QWidget):
             screen = QApplication.primaryScreen()
         area = screen.availableGeometry()
         self.anchor = on_screen(self.anchor, area)
-        small, wide = frames(self.anchor, area)
+        pos = QPoint(self.anchor)
+        if self.fold_mode == "edge":
+            pos.setY(area.top() + 6)
+        small, wide = frames(pos, area)
+        self.edge_y = screen.geometry().top()
+        if self.fold_mode != "compact":
+            small = QRectF(pos.x() - LINE_W / 2, pos.y() + (5 if self.fold_mode == "line" else 0),
+                           LINE_W, LINE_H if self.fold_mode == "line" else 0)
         offset = wide.topLeft().toPoint() - QPoint(MARGIN, MARGIN)
         self.small = small.translated(-offset)
         self.wide = wide.translated(-offset)
@@ -153,11 +174,28 @@ class Island(QWidget):
 
     def box(self):
         t = self.spring.value
+        if self.fold_mode != "compact":
+            t = max(0, t)
         return QRectF(lerp(self.small.x(), self.wide.x(), t),
-                      lerp(self.small.y(), self.wide.y(), t), lerp(CW, W, t), lerp(CH, H, t))
+                      lerp(self.small.y(), self.wide.y(), t),
+                      lerp(self.small.width(), W, t), lerp(self.small.height(), H, t))
+
+    def hover_area(self, cursor):
+        if self.fold_mode == "edge":
+            y = cursor.y() + self.y()
+            x = cursor.x() + self.x()
+            if abs(x - self.anchor.x()) <= CW // 2 and y >= self.edge_y:
+                # Only the very top row wakes the player. Keep a bridge over the gap.
+                if y == self.edge_y or (self.hover.expanded and y <= self.y() + self.wide.top() + 14):
+                    return True
+        if self.fold_mode == "line" and self.small.adjusted(-4, -6, 4, 6).contains(QPointF(cursor)):
+            return True
+        return self.inside(cursor)
 
     def inside(self, point):
         box = self.box()
+        if self.fold_mode == "edge" and self.spring.value <= .001:
+            return False
         radius = lerp(CH / 2, 32, clamp(self.spring.value))
         path = QPainterPath()
         path.addRoundedRect(box, radius, radius)
@@ -166,10 +204,18 @@ class Island(QWidget):
     def hit(self, point):
         if not self.inside(point):
             return ""
+        if self.fold_mode != "compact":
+            if self.spring.value < .91:
+                return "body"
+            box = self.box()
+            return self.skin.hit(QPointF((point.x() - box.x()) * W / box.width(),
+                                         (point.y() - box.y()) * H / box.height()), 1)
         return self.skin.hit(QPointF(point) - self.box().topLeft(), self.spring.value)
 
     def save(self):
         cfg = dict(cx=self.anchor.x(), y=self.anchor.y(),
+                   fold_mode=self.fold_mode, adaptive_background=self.adaptive,
+                   check_updates=self.updates.auto.isChecked(), last_update_check=self.updates.last,
                    opacity=self.skin.opacity, reduced=self.skin.reduced,
                    volume_mode=self.skin.volume_mode, notifications=self.notifications,
                    private_notifications=self.private, redirect_banners=self.redirect)
@@ -224,6 +270,20 @@ class Island(QWidget):
             QUrl("ms-settings:privacy-notifications")))
         alerts.aboutToShow.connect(self.alert_status)
         menu.addSeparator()
+        folded = menu.addMenu("В свёрнутом виде")
+        group = QActionGroup(folded)
+        self.fold_actions = {}
+        for mode, label in FOLD_MODES.items():
+            action = folded.addAction(label)
+            action.setCheckable(True)
+            group.addAction(action)
+            action.setChecked(self.fold_mode == mode)
+            action.triggered.connect(lambda checked=False, m=mode: self.set_fold_mode(m))
+            self.fold_actions[mode] = action
+        self.adaptive_action = menu.addAction("Подстраивать цвет под фон")
+        self.adaptive_action.setCheckable(True)
+        self.adaptive_action.setChecked(self.adaptive)
+        self.adaptive_action.triggered.connect(self.set_adaptive)
         pin = menu.addAction("Оставить раскрытым")
         pin.setCheckable(True)
         pin.triggered.connect(self.toggle_pin)
@@ -268,6 +328,8 @@ class Island(QWidget):
         self.saved_menu = menu.addMenu("Любимое на этом ПК")
         self.saved_menu.aboutToShow.connect(self.fill_favorites)
         menu.addSeparator()
+        self.check_action = menu.addAction("Проверить обновления")
+        self.check_action.triggered.connect(self.open_updates)
         # A normal Qt quit asks closeEvent first, which hides the widget to
         # the tray. Explicit Exit must stop the event loop and run shutdown.
         menu.addAction("Выход").triggered.connect(lambda: QApplication.instance().exit(0))
@@ -292,6 +354,20 @@ class Island(QWidget):
             self.feed_status.setText(self.guard.status)
         self.access_settings.setVisible(state in ("error", "denied"))
 
+    def update_available(self, version):
+        self.pending_version = version if self.updates.background else ""
+        self.check_action.setText("Скачать обновление " + version if version else "Проверить обновления")
+
+    def activate_card(self):
+        if self.update_card:
+            self.open_updates()
+
+    def open_updates(self):
+        self.pending_version = ""
+        if self.update_card:
+            self.dismiss_alert()
+        self.updates.open_panel()
+
     def set_redirect(self, on):
         self.redirect = on
         self.sync_banners(time.monotonic())
@@ -305,6 +381,7 @@ class Island(QWidget):
 
     def reset_alerts(self):
         self.card.clear()
+        self.update_card = False
         self._preview = False
         self.banner.snap(0)
         if self.feed:
@@ -347,11 +424,14 @@ class Island(QWidget):
         self.present_alert(Alert(APP) if self.private else
                            Alert(APP, "Новое сообщение", "Теперь уведомления появляются в отдельном окне."), True)
 
-    def present_alert(self, alert, preview=False):
+    def present_alert(self, alert, preview=False, update=False):
         self._preview = preview
+        self.update_card = update
         self.card.present(alert)
         self.banner.target = 1.0
         self.duration = BANNER_TIME if preview or not self.feed else self.feed.duration()
+        if update:
+            self.duration = 10
         self.banner_until = time.monotonic() + self.duration
         self.timer.start(16)
 
@@ -375,6 +455,12 @@ class Island(QWidget):
             alert = self.feed.take(now)
             if alert:
                 self.present_alert(alert)
+        if (self.pending_version and not self.card.alert and not held
+                and self.updates.auto.isChecked() and accepts_banners()):
+            self.present_alert(Alert(APP, f"Доступна версия {self.pending_version}",
+                                     "Нажмите, чтобы скачать обновление с GitHub."),
+                               preview=True, update=True)
+            self.pending_version = ""
         if self.skin.reduced:
             self.banner.snap(self.banner.target)
         else:
@@ -382,6 +468,7 @@ class Island(QWidget):
         if not self.banner.moving and self.banner.target == 0 and self.card.alert:
             self.card.clear()
             self._preview = False
+            self.update_card = False
         if self.card.alert:
             screen = QApplication.screenAt(self.anchor) or self.screen()
             self.card.follow(self.box().translated(self.pos()), screen.availableGeometry(),
@@ -448,6 +535,23 @@ class Island(QWidget):
         self.layout_island()
         self.save()
         self.reveal()
+
+    def set_fold_mode(self, mode):
+        if mode not in FOLD_MODES:
+            return
+        self.fold_mode = mode
+        self.fold_actions[mode].setChecked(True)
+        self.open_until = 0
+        self.hover.fold()
+        self.layout_island()
+        self.save()
+
+    def set_adaptive(self, on):
+        self.adaptive = on
+        self.backdrop.reset()
+        self.skin.backdrop = self.card.backdrop = None
+        self.save()
+        self.update()
 
     def set_transparency(self, percent):
         self.percent.setText(f"{percent}%")
@@ -531,12 +635,14 @@ class Island(QWidget):
         self.skin.pressed = self.skin.hot = ""
         self.down_at = None
         self.timer.stop()
+        self.backdrop.reset()
+        self.open_until = 0
         self.bridge.expanded = False
         self.bridge.visible = False
         self.hide()
         self.reset_alerts()
 
-    def reveal(self):
+    def reveal(self, initial=False):
         hidden = not self.isVisible()
         self.bridge.visible = True
         self.bridge.command("refresh")
@@ -544,6 +650,10 @@ class Island(QWidget):
         self.show()
         if hidden:
             self.reset_alerts()
+        if not initial and self.fold_mode != "compact":
+            self.hover.expanded = True
+            self.hover.blocked = False
+            self.open_until = time.monotonic() + 1.5
         self.raise_()
         self._last = time.monotonic()
         self.timer.start(16)
@@ -552,6 +662,8 @@ class Island(QWidget):
 
     def shutdown(self):
         self._quitting = True
+        self.backdrop.close()
+        self.updates.shutdown()
         self.card.clear()
         if self.guard:
             self.guard.close()
@@ -643,6 +755,7 @@ class Island(QWidget):
                 pulse.value = max(.7, pulse.value)
                 pulse.velocity = 0
             if key == "body":
+                self.open_until = 0
                 if self.hover.expanded:
                     self.hover.fold()
                 else:
@@ -711,9 +824,10 @@ class Island(QWidget):
         now = time.monotonic()
         dt, self._last = min(.1, now - self._last), now
         cursor = self.mapFromGlobal(QCursor.pos())
-        inside = self.inside(cursor)
+        inside = self.hover_area(cursor)
         held = self.down_at is not None or self.menu.isVisible() or self.volume_menu.isVisible()
-        self.hover.sample(inside, held or (self.card.isVisible() and self.card.underMouse()), now)
+        self.hover.sample(inside, held or now < self.open_until or
+                          (self.card.isVisible() and self.card.underMouse()), now)
         self.bridge.expanded = self.hover.expanded
         s = self.skin
         was_moving = self.spring.moving or self.hover.expanded != self.spring.target
@@ -727,7 +841,6 @@ class Island(QWidget):
             self.spring.snap(self.spring.target)
         else:
             self.spring.step(dt, 20 if self.hover.expanded else 22, .76)
-        self.step_alert(now, dt, held)
         pin_changed = s.pinned != self.hover.pinned
         s.pinned = self.hover.pinned
         self.refresh_hover(cursor)
@@ -760,9 +873,17 @@ class Island(QWidget):
                 s.pressed = ""
                 self.down_at = None
         s.sync(track, sound, now, dt)
+        if self.adaptive and not self.spring.moving and not held and not self.card.alert:
+            screen = QApplication.screenAt(self.anchor) or self.screen()
+            if self.fold_mode != "edge" or self.hover.expanded or self.notifications:
+                color = self.backdrop.poll(now, self.box().translated(self.pos()), screen)
+                changed |= s.tint_background(color, dt)
+        self.card.accent, self.card.backdrop = s.music_color(), s.backdrop
+        self.step_alert(now, dt, held)
         busy = self.spring.moving or held or s.fade < 1 or any(
             x.moving for seq in (s.hover, s.movement) for x in seq.values())
-        animated = (track.playing or s.scroll) and not s.reduced
+        animated = ((track.playing or s.scroll) and not s.reduced
+                    and (self.fold_mode == "compact" or self.hover.expanded))
         if busy or was_moving or changed or animated or pin_changed:
             self.update()
         interval = 16 if busy or self.banner.moving else 32 if animated or inside else 55
@@ -772,7 +893,10 @@ class Island(QWidget):
     def paintEvent(self, event):
         p = QPainter(self)
         try:
-            self.skin.paint(p, self.box(), self.spring.value, time.monotonic())
+            if self.fold_mode == "compact":
+                self.skin.paint(p, self.box(), self.spring.value, time.monotonic())
+            else:
+                self.skin.paint_folded(p, self.box(), self.spring.value, time.monotonic(), self.fold_mode)
         finally:
             p.end()
 
@@ -810,7 +934,7 @@ def main():
     wake.timeout.connect(check_relaunch)
     wake.start(300)
     app.aboutToQuit.connect(window.shutdown)
-    window.reveal()
+    window.reveal(initial=True)
     code = app.exec()
     wake.stop()
     ctypes.windll.kernel32.CloseHandle(wintypes.HANDLE(handle))

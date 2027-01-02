@@ -40,6 +40,7 @@ def body_lines(text):
 
 class NotificationCard(QWidget):
     dismissed = Signal()
+    activated = Signal()
 
     def __init__(self, owner):
         super().__init__(owner, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint |
@@ -51,6 +52,8 @@ class NotificationCard(QWidget):
         self.setWindowTitle("Media Island · Уведомление")
         self.alert = None
         self.icon = QImage()
+        self.accent = QColor("#ffa38c")
+        self.backdrop = None
         self.lines = ()
         self.remaining = 1.0
         self.pressed = False
@@ -70,8 +73,6 @@ class NotificationCard(QWidget):
         self.card_h = 88 + 19 * len(self.lines)
         self.setFixedSize(W + 2 * PAD, self.card_h + 2 * PAD)
         self.icon = QImage.fromData(alert.logo) if alert.logo else QImage()
-        hue = sum((n + 1) * ord(c) for n, c in enumerate(alert.app)) % 360
-        self.accent = QColor.fromHsv(hue, 100, 255)
         self.update()
 
     def follow(self, player, area, level, remaining):
@@ -99,6 +100,8 @@ class NotificationCard(QWidget):
         if self.pressed and event.button() == Qt.MouseButton.LeftButton:
             self.pressed = False
             if self.rect().contains(event.position().toPoint()):
+                if event.position().x() < PAD + W - 46 or event.position().y() > PAD + 46:
+                    self.activated.emit()
                 self.dismissed.emit()
             self.update()
 
@@ -123,7 +126,7 @@ class NotificationCard(QWidget):
 
     def draw_card(self, p):
         h, accent = self.card_h, self.accent
-        surface(p, QRectF(0, 0, W, h), 25, accent, .95, .97)
+        surface(p, QRectF(0, 0, W, h), 25, accent, .95, .97, self.backdrop)
         tile = QRectF(17, (h - 48) / 2 - 2, 48, 48)
         rounded(p, tile, 15, tint(accent, 48))
         if self.icon.isNull():
