@@ -13,6 +13,7 @@ from motion import Spring, marquee_offset
 CW, CH = 238, 46
 LINE_W, LINE_H = 112, 5
 W, H = 378, 220
+HEADSET_H = 39
 MARGIN = 18
 BUTTONS = {
     "like": (339, 66, 17),
@@ -119,6 +120,7 @@ def surface(p, b, r, accent, f, opacity, backdrop=None):
 class Skin:
     def __init__(self):
         self.track, self.sound = Track(), Sound()
+        self.headset = None
         self.cover, self.accent = cover_and_color(b"")
         self.old_cover, self.old_accent = self.cover, self.accent
         self.fade = 1.0
@@ -160,6 +162,10 @@ class Skin:
             self.movement[key].step(dt, 43 if self.pressed == key else 31, .55)
             self.hover[key].step(dt, 30, .85)
 
+    @property
+    def height(self):
+        return H + (HEADSET_H if self.headset else 0)
+
     def enabled(self, name):
         return {
             "toggle": self.track.toggle, "prev": self.track.previous,
@@ -176,7 +182,7 @@ class Skin:
                 return "toggle" if self.enabled("toggle") else "disabled"
         elif t > .9:
             x -= (W - CW) * (t - 1) / 2
-            y -= (H - CH) * (t - 1) / 2
+            y -= (self.height - CH) * (t - 1) / 2
             if MODE_BUTTON.contains(QPointF(x, y)):
                 return "mode"
             for key, (cx, cy, r) in BUTTONS.items():
@@ -203,6 +209,7 @@ class Skin:
 
     def paint_folded(self, p, box, t, now, mode):
         # Grow the glass first, then reveal controls without stretching text.
+        height = self.height
         f = clamp(t)
         if mode == "edge" and f <= .001:
             return
@@ -227,21 +234,21 @@ class Skin:
             rounded(p, line, LINE_H / 2, gradient)
         if f >= 1:
             p.translate(box.center())
-            p.scale(box.width() / W, box.height() / H)
-            self.paint(p, QRectF(-W / 2, -H / 2, W, H), 1, now)
+            p.scale(box.width() / W, box.height() / height)
+            self.paint(p, QRectF(-W / 2, -height / 2, W, height), 1, now)
         elif f > .5:
-            layer = QImage(W, H, QImage.Format.Format_ARGB32_Premultiplied)
+            layer = QImage(W, height, QImage.Format.Format_ARGB32_Premultiplied)
             layer.fill(Qt.GlobalColor.transparent)
             canvas = QPainter(layer)
             try:
-                self.paint(canvas, QRectF(0, 0, W, H), 1, now, contents_only=True)
+                self.paint(canvas, QRectF(0, 0, W, height), 1, now, contents_only=True)
             finally:
                 canvas.end()
             mask = QPainterPath()
             mask.addRoundedRect(box, 32, 32)
             p.setClipPath(mask)
             p.setOpacity(smooth((f - .5) * 2))
-            p.drawImage(box.center() - QPointF(W / 2, H / 2), layer)
+            p.drawImage(box.center() - QPointF(W / 2, height / 2), layer)
         p.restore()
 
     def paint(self, p, box, t, now, contents_only=False):
@@ -276,7 +283,7 @@ class Skin:
             p.setOpacity(opened)
             p.translate(w / 2, h)
             p.scale(f, f)
-            p.translate(-W / 2, -H)
+            p.translate(-W / 2, -self.height)
             self._expanded(p, now, accent)
             p.restore()
         start_x = CW - (57 if self.track.app_id else 32)
@@ -394,6 +401,37 @@ class Skin:
             field(p, 130, 192, 182, "Сейчас недоступно", font(12), SUB, CENTER)
         value = f"{round(volume * 100)}%" if self.sound.available else "—"
         field(p, 315, 192, 41, value, font(12, True), SUB, RIGHT)
+        if self.headset:
+            self._battery(p, accent)
+
+    def _battery(self, p, accent):
+        item = self.headset
+        amount = item.percent
+        color = (SUB if amount is None else QColor("#70e1af") if item.charging else
+                 QColor("#ff796d") if amount <= 15 else accent)
+        p.save()
+        p.translate(18, 213)
+        rounded(p, QRectF(0, 0, W - 36, 31), 15.5, tint(color, 24))
+        p.setPen(stroke(color, 1.7))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawArc(QRectF(13, 8, 15, 16), 0, 180 * 16)
+        for x in (12, 24):
+            rounded(p, QRectF(x, 15, 5, 8), 2.2, color)
+        field(p, 38, 15, 155, item.name, font(12, True), WHITE)
+        if amount is None:
+            field(p, 195, 15, 132, "Нет данных", font(12), SUB, RIGHT)
+        else:
+            if item.charging:
+                field(p, 176, 15, 108, "Заряжаются", font(11), color, RIGHT)
+            else:
+                for i in range(10):
+                    tile = QRectF(201 + 8.6 * i, 11, 6, 9)
+                    rounded(p, tile, 2, tint(WHITE, 35))
+                    fill = clamp(amount / 10 - i)
+                    if fill:
+                        rounded(p, QRectF(tile.x(), 11, max(1, 6 * fill), 9), 2, color)
+            field(p, 289, 15, 38, f"{amount}%", font(12, True), color, RIGHT)
+        p.restore()
 
     def _slider(self, p, key, fraction, color):
         start, end, y = SLIDERS[key]

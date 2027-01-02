@@ -8,6 +8,10 @@ from pathlib import Path
 import sys
 import time
 
+if __name__ == "__main__" and sys.argv[1:2] == ["--apply-update"]:
+    from installer import apply_update
+    sys.exit(apply_update(*sys.argv[2:]) if len(sys.argv) == 4 else 2)
+
 if __name__ == "__main__" and sys.argv[1:] == ["--banner-guard"]:
     from banners import guard
     sys.exit(guard())
@@ -18,6 +22,7 @@ from PySide6.QtWidgets import (QApplication, QMenu, QSystemTrayIcon, QWidget, QL
                                QVBoxLayout, QHBoxLayout, QSlider, QWidgetAction)
 
 from artwork import app_icon
+import snap
 from backdrop import Backdrop
 import startup
 from banners import BannerGuard
@@ -29,7 +34,7 @@ from volume_menu import VolumeMenu
 from media import MediaBridge, Sound, clamp
 from player_ui import is_yandex, YANDEX
 from motion import Hover, Spring
-from skin import CH, CW, H, LINE_H, LINE_W, MARGIN, MODE_BUTTON, SLIDERS, W, Skin, lerp
+from skin import CH, CW, H, HEADSET_H, LINE_H, LINE_W, MARGIN, MODE_BUTTON, SLIDERS, W, Skin, lerp
 
 APP = "Media Island"
 FOLD_MODES = {"compact": "Мини-плеер", "line": "Тонкая полоска",
@@ -52,11 +57,11 @@ def on_screen(anchor, area):
                   int(clamp(anchor.y(), area.top(), area.bottom() + 1 - CH)))
 
 
-def frames(anchor, area):
+def frames(anchor, area, height=H):
     x, y = anchor.x(), anchor.y()
     small = QRectF(x - CW / 2, y, CW, CH)
     wide = QRectF(clamp(x - W / 2, area.left(), area.right() + 1 - W),
-                  clamp(y, area.top(), area.bottom() + 1 - H), W, H)
+                  clamp(y, area.top(), area.bottom() + 1 - height), W, height)
     return small, wide
 
 
@@ -69,7 +74,7 @@ class Island(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.setMouseTracking(True)
         self.setWindowTitle(APP)
-        self.setFixedSize(W + 2 * MARGIN, H + 2 * MARGIN)
+        self.setFixedSize(W + 2 * MARGIN, H + HEADSET_H + 2 * MARGIN)
         self.bridge, self.config = bridge, config
         self.skin, self.hover, self.spring = Skin(), Hover(), Spring()
         self.down_at = self.drag_origin = None
@@ -79,6 +84,9 @@ class Island(QWidget):
         self._tray = None
         self._quitting = False
         cfg = read_config(config)
+        slot = cfg.get("snap_slot")
+        self.snap_slot = slot if type(slot) is int and 0 <= slot < 9 else None
+        self.guides = snap.Guides(self)
         self.fold_mode = next((mode for mode in FOLD_MODES if cfg.get("fold_mode") == mode), "compact")
         self.adaptive = cfg.get("adaptive_background") is True
         self.backdrop = Backdrop()
@@ -94,6 +102,7 @@ class Island(QWidget):
         self.updates = UpdatePanel(cfg, use_tray)
         self.updates.preferences.connect(self.save)
         self.updates.available.connect(self.update_available)
+        self.updates.restart.connect(self.restart_for_update)
         self.pending_version = ""
         self.update_card = False
         self.banner = Spring()
@@ -161,11 +170,15 @@ class Island(QWidget):
         pos = QPoint(self.anchor)
         if self.fold_mode == "edge":
             pos.setY(area.top() + 6)
-        small, wide = frames(pos, area)
+        small, wide = frames(pos, area, self.skin.height)
         self.edge_y = screen.geometry().top()
         if self.fold_mode != "compact":
             small = QRectF(pos.x() - LINE_W / 2, pos.y() + (5 if self.fold_mode == "line" else 0),
                            LINE_W, LINE_H if self.fold_mode == "line" else 0)
+        if self.snap_slot is not None:
+            small = snap.aligned(area, self.snap_slot, small.width(), small.height())
+            wide = snap.aligned(area, self.snap_slot, W, self.skin.height)
+            self.anchor = QPoint(round(small.center().x()), round(small.top()))
         offset = wide.topLeft().toPoint() - QPoint(MARGIN, MARGIN)
         self.small = small.translated(-offset)
         self.wide = wide.translated(-offset)
@@ -178,7 +191,7 @@ class Island(QWidget):
             t = max(0, t)
         return QRectF(lerp(self.small.x(), self.wide.x(), t),
                       lerp(self.small.y(), self.wide.y(), t),
-                      lerp(self.small.width(), W, t), lerp(self.small.height(), H, t))
+                      lerp(self.small.width(), W, t), lerp(self.small.height(), self.wide.height(), t))
 
     def hover_area(self, cursor):
         if self.fold_mode == "edge":
@@ -186,7 +199,7 @@ class Island(QWidget):
             x = cursor.x() + self.x()
             if abs(x - self.anchor.x()) <= CW // 2 and y >= self.edge_y:
                 # Only the very top row wakes the player. Keep a bridge over the gap.
-                if y == self.edge_y or (self.hover.expanded and y <= self.y() + self.wide.top() + 14):
+                if y == self.edge_y or (self.hover.expanded and y <= self.edge_y + 24):
                     return True
         if self.fold_mode == "line" and self.small.adjusted(-4, -6, 4, 6).contains(QPointF(cursor)):
             return True
@@ -209,11 +222,12 @@ class Island(QWidget):
                 return "body"
             box = self.box()
             return self.skin.hit(QPointF((point.x() - box.x()) * W / box.width(),
-                                         (point.y() - box.y()) * H / box.height()), 1)
+                                         (point.y() - box.y()) * self.skin.height / box.height()), 1)
         return self.skin.hit(QPointF(point) - self.box().topLeft(), self.spring.value)
 
     def save(self):
         cfg = dict(cx=self.anchor.x(), y=self.anchor.y(),
+                   snap_slot=self.snap_slot,
                    fold_mode=self.fold_mode, adaptive_background=self.adaptive,
                    check_updates=self.updates.auto.isChecked(), last_update_check=self.updates.last,
                    opacity=self.skin.opacity, reduced=self.skin.reduced,
@@ -284,6 +298,17 @@ class Island(QWidget):
         self.adaptive_action.setCheckable(True)
         self.adaptive_action.setChecked(self.adaptive)
         self.adaptive_action.triggered.connect(self.set_adaptive)
+        locations = menu.addMenu("Положение на экране")
+        self.location_actions = []
+        for i, label in enumerate(snap.LABELS):
+            if i in (3, 6):
+                locations.addSeparator()
+            action = locations.addAction(label)
+            action.setCheckable(True)
+            action.triggered.connect(lambda checked=False, index=i: self.place(index))
+            self.location_actions.append(action)
+        locations.addSeparator()
+        locations.addAction("При перетаскивании зажмите Shift").setEnabled(False)
         pin = menu.addAction("Оставить раскрытым")
         pin.setCheckable(True)
         pin.triggered.connect(self.toggle_pin)
@@ -338,6 +363,8 @@ class Island(QWidget):
             show.setText("Скрыть в трей" if self.isVisible() else "Показать островок")
             show.setEnabled(bool(self._tray))
             pin.setChecked(self.hover.pinned)
+            for i, item in enumerate(self.location_actions):
+                item.setChecked(self.snap_slot == i)
             self.refresh_autostart()
         menu.aboutToShow.connect(prepare)
         return menu
@@ -356,7 +383,11 @@ class Island(QWidget):
 
     def update_available(self, version):
         self.pending_version = version if self.updates.background else ""
-        self.check_action.setText("Скачать обновление " + version if version else "Проверить обновления")
+        self.check_action.setText("Обновить до " + version if version else "Проверить обновления")
+
+    def restart_for_update(self):
+        self.save()
+        QApplication.instance().exit(0)
 
     def activate_card(self):
         if self.update_card:
@@ -458,7 +489,7 @@ class Island(QWidget):
         if (self.pending_version and not self.card.alert and not held
                 and self.updates.auto.isChecked() and accepts_banners()):
             self.present_alert(Alert(APP, f"Доступна версия {self.pending_version}",
-                                     "Нажмите, чтобы скачать обновление с GitHub."),
+                                     "Нажмите, чтобы перейти к обновлению."),
                                preview=True, update=True)
             self.pending_version = ""
         if self.skin.reduced:
@@ -531,7 +562,14 @@ class Island(QWidget):
         self.update()
 
     def reset_position(self):
+        self.snap_slot = None
         self.anchor = self.default_anchor()
+        self.layout_island()
+        self.save()
+        self.reveal()
+
+    def place(self, index):
+        self.snap_slot = index
         self.layout_island()
         self.save()
         self.reveal()
@@ -627,6 +665,7 @@ class Island(QWidget):
             self.reveal()
 
     def hide_to_tray(self):
+        self.guides.hide()
         if not self._tray:
             self.hover.fold()
             return
@@ -662,6 +701,7 @@ class Island(QWidget):
 
     def shutdown(self):
         self._quitting = True
+        self.guides.hide()
         self.backdrop.close()
         self.updates.shutdown()
         self.card.clear()
@@ -729,13 +769,25 @@ class Island(QWidget):
                 delta = pos - self.down_at
                 if delta.manhattanLength() >= 5 or self.dragged:
                     self.dragged = True
-                    screen = QApplication.screenAt(pos) or self.screen()
-                    self.anchor = on_screen(self.drag_origin + delta, screen.availableGeometry())
-                    self.layout_island()
+                    self.move_widget(pos, event.modifiers())
             elif self.skin.pressed in SLIDERS:
                 self.slide(event.position())
         else:
             self.refresh_hover(event.position())
+
+    def move_widget(self, pos, modifiers):
+        screen = QApplication.screenAt(pos) or self.screen()
+        area = screen.availableGeometry()
+        magnetic = bool(modifiers & Qt.KeyboardModifier.ShiftModifier)
+        self.snap_slot = snap.location(area, pos) if magnetic else None
+        point = pos if magnetic else self.drag_origin + (pos - self.down_at)
+        self.anchor = on_screen(point, area)
+        self.layout_island()
+        if magnetic:
+            self.guides.indicate(area, self.snap_slot, self.box().translated(self.pos()),
+                                 self.skin.music_color())
+        else:
+            self.guides.hide()
 
     def mouseReleaseEvent(self, event):
         if event.button() != Qt.MouseButton.LeftButton or self.down_at is None:
@@ -747,6 +799,8 @@ class Island(QWidget):
                 self.bridge.command(key, self.skin.seek_preview)
                 self.seek_until = time.monotonic() + .82
         elif self.dragged:
+            self.move_widget(event.globalPosition().toPoint(), event.modifiers())
+            self.guides.hide()
             self.save()
         elif key == self.hit(event.position()):
             if key in self.skin.movement and not self.skin.reduced:
@@ -828,11 +882,25 @@ class Island(QWidget):
         held = self.down_at is not None or self.menu.isVisible() or self.volume_menu.isVisible()
         self.hover.sample(inside, held or now < self.open_until or
                           (self.card.isVisible() and self.card.underMouse()), now)
+        if self.dragged and self.down_at is not None and self.skin.pressed == "body":
+            modifiers = QApplication.queryKeyboardModifiers()
+            if bool(modifiers & Qt.KeyboardModifier.ShiftModifier) != self.guides.isVisible():
+                self.move_widget(QCursor.pos(), modifiers)
         self.bridge.expanded = self.hover.expanded
         s = self.skin
+        headset = getattr(self.bridge, "headset", None)
+        if not held and s.headset != headset:
+            previous = s.height
+            s.headset = headset
+            if previous != s.height:
+                self.layout_island()
+            self.update()
         was_moving = self.spring.moving or self.hover.expanded != self.spring.target
         if self.hover.expanded != self.spring.target:
             self.spring.target = float(self.hover.expanded)
+            if (self.hover.expanded and self.fold_mode == "edge"
+                    and self.snap_slot is not None and self.snap_slot >= 3):
+                self.open_until = now + 1.3
             s.expanded_at = now
             if not self.hover.expanded:
                 s.appear_at = now
@@ -935,6 +1003,13 @@ def main():
     wake.start(300)
     app.aboutToQuit.connect(window.shutdown)
     window.reveal(initial=True)
+    if len(sys.argv) == 4 and sys.argv[1] == "--finish-update":
+        from installer import acknowledge
+        def finish():
+            acknowledge(sys.argv[2], sys.argv[3],
+                        lambda title, body: window.present_alert(Alert(APP, title, body), preview=True),
+                        QTimer.singleShot)
+        QTimer.singleShot(1300, finish)
     code = app.exec()
     wake.stop()
     ctypes.windll.kernel32.CloseHandle(wintypes.HANDLE(handle))

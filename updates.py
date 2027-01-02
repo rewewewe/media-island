@@ -12,7 +12,7 @@ import time
 from urllib.parse import urlsplit
 from urllib.request import build_opener, HTTPRedirectHandler, Request
 
-VERSION = "1.4.1"
+VERSION = "1.5.0"
 REPO = "rewewewe/media-island"
 LATEST = f"https://api.github.com/repos/{REPO}/releases/latest"
 RELEASES = f"https://github.com/{REPO}/releases"
@@ -165,8 +165,9 @@ class Transfer:
         self.cancel = threading.Event()
         self.received = 0
         self.result = None
+        self.phase = "download"
 
-    def start(self, release=None, folder=None):
+    def start(self, release=None, folder=None, install=False):
         def run():
             try:
                 if release is None:
@@ -174,14 +175,22 @@ class Transfer:
                 else:
                     def progress(value):
                         self.received = value
-                    result = ("saved", download(release, folder, self.cancel, progress))
+                    if install:
+                        from installer import prepare
+                        result = ("prepared", prepare(release, self, progress))
+                    else:
+                        result = ("saved", download(release, folder, self.cancel, progress))
             except Cancelled:
                 result = ("cancelled", None)
             except UpdateError as e:
                 result = ("error", str(e))
             except (FileExistsError, PermissionError, NotADirectoryError):
-                result = ("folder", "Не удалось записать файл. Выберите другую папку.")
+                result = (("error", "Не удалось подготовить замену файла. Плеер продолжает работать.")
+                          if install else ("folder", "Не удалось записать файл. Выберите другую папку."))
             except Exception:
                 result = ("error", "Не удалось завершить запрос. Проверьте соединение и место на диске.")
+            if self.cancel.is_set() and result[0] == "prepared":
+                from installer import cancel_prepared
+                cancel_prepared(result[1])
             self.result = ("cancelled", None) if self.cancel.is_set() else result
         threading.Thread(target=run, daemon=True, name="GitHub update").start()

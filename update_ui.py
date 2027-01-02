@@ -6,9 +6,11 @@ from PySide6.QtWidgets import (QCheckBox, QDialog, QFileDialog, QHBoxLayout, QLa
 import time
 
 from updates import DAY, RELEASES, VERSION, Transfer, program_folder
+import installer
 
 
 class UpdatePanel(QDialog):
+    restart = Signal()
     preferences = Signal()
     available = Signal(str)
 
@@ -99,7 +101,7 @@ class UpdatePanel(QDialog):
         self.note.setFixedHeight(max(44, self.note.heightForWidth(self.width() - 50) + 6))
         self.progress.setVisible(mode in ("checking", "loading", "cancelling"))
         self.action.setText(button)
-        self.action.setEnabled(mode != "cancelling")
+        self.action.setEnabled(mode not in ("cancelling", "installing"))
         self.adjustSize()
 
     def open_panel(self):
@@ -125,6 +127,11 @@ class UpdatePanel(QDialog):
         self.poller.start()
 
     def offer(self):
+        if installer.installed():
+            self.state("offer", "Доступна версия " + self.release.version,
+                       f"Скачаем {self.release.size / 1048576:.1f} МБ, проверим файлы и перезапустим "
+                       "плеер. Ваши настройки сохранятся.", "Обновить")
+            return
         self.state("offer", "Доступна версия " + self.release.version,
                    "Скачаем ZIP для Windows и сверим его с данными GitHub. "
                    "Плеер продолжит работать.", f"Скачать · {self.release.size / 1048576:.1f} МБ")
@@ -134,7 +141,7 @@ class UpdatePanel(QDialog):
         self.progress.setValue(0)
         self.state("loading", "Скачиваем обновление", "Подключаемся к GitHub…", "Отмена")
         self.job = Transfer()
-        self.job.start(self.release, folder)
+        self.job.start(self.release, folder, install=installer.installed())
         self.poller.start()
 
     def act(self):
@@ -157,15 +164,30 @@ class UpdatePanel(QDialog):
     def poll(self):
         result = self.job.result
         if result is None:
-            if self.mode == "loading":
+            if self.mode == "loading" and self.job.phase == "verify":
+                self.title.setText("Готовим обновление")
+                self.note.setText("Проверяем файлы и сохраняем предыдущую версию.")
+            elif self.mode == "loading":
                 n, total = self.job.received, self.release.size
                 self.progress.setValue(round(100 * n / total))
                 self.note.setText(f"{n / 1048576:.1f} из {total / 1048576:.1f} МБ")
             return
         self.poller.stop()
+        cancelled = self.job.cancel.is_set()
         self.job = None
         kind, data = result
-        if kind == "checked":
+        if kind == "prepared":
+            if cancelled or not installer.commit(data):
+                import threading
+                threading.Thread(target=installer.cancel_prepared, args=(data,), daemon=True).start()
+                if cancelled:
+                    self.offer()
+                else:
+                    self.state("error", "Не удалось обновить", "Текущая версия работает.", "Повторить")
+                return
+            self.state("installing", "Перезапускаем плеер", "Устанавливаем обновление…", "Обновляем…")
+            self.restart.emit()
+        elif kind == "checked":
             self.last = int(time.time())
             self.preferences.emit()
             self.release = data

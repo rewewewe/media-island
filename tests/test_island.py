@@ -26,6 +26,8 @@ from skin import W, H, CW, CH, BUTTONS
 from popup import GAP, PAD, body_lines, placement
 from backdrop import strip
 from updates import Release
+from headset import Headset
+import snap
 
 
 class MotionTest(unittest.TestCase):
@@ -129,14 +131,14 @@ class WidgetTest(unittest.TestCase):
         self.app.processEvents()
         self.tmp.cleanup()
 
-    def send(self, kind, pos):
+    def send(self, kind, pos, modifiers=Qt.KeyboardModifier.NoModifier):
         local = self.w.box().topLeft() + QPointF(*pos)
         left = Qt.MouseButton.LeftButton
         none = Qt.MouseButton.NoButton
         ev = QMouseEvent(kind, local, self.w.mapToGlobal(local),
                          none if kind == QEvent.Type.MouseMove else left,
                          none if kind == QEvent.Type.MouseButtonRelease else left,
-                         Qt.KeyboardModifier.NoModifier)
+                         modifiers)
         QApplication.sendEvent(self.w, ev)
 
     def click(self, point):
@@ -246,6 +248,76 @@ class WidgetTest(unittest.TestCase):
         cfg = read_config(self.w.config)
         self.assertEqual((cfg["cx"], cfg["y"]), (start.x() + 46, start.y() + 42))
         self.assertEqual(self.bridge.commands, [])
+
+    def test_shift_drag_center_and_release(self):
+        w = self.w
+        w.spring.snap(1)
+        area = w.screen().availableGeometry()
+        shift = Qt.KeyboardModifier.ShiftModifier
+        self.send(QEvent.Type.MouseButtonPress, (105, 50))
+        def at_center(kind):
+            point = QPointF(w.mapFromGlobal(area.center())) - w.box().topLeft()
+            self.send(kind, (point.x(), point.y()), shift)
+        at_center(QEvent.Type.MouseMove)
+        self.assertTrue(w.guides.isVisible())
+        self.assertEqual(w.snap_slot, 4)
+        at_center(QEvent.Type.MouseButtonRelease)
+        self.assertFalse(w.guides.isVisible())
+        self.assertEqual(read_config(w.config)["snap_slot"], 4)
+        self.assertEqual(w.box().translated(w.pos()), snap.aligned(area, 4, W, H))
+        self.send(QEvent.Type.MouseButtonPress, (105, 50))
+        self.send(QEvent.Type.MouseMove, (150, 88))
+        self.send(QEvent.Type.MouseButtonRelease, (105, 50))
+        self.assertIsNone(w.snap_slot)
+        self.assertIsNone(read_config(w.config)["snap_slot"])
+
+    def test_nine_locations_scale_to_current_monitor(self):
+        for area in (QRect(-1920, -180, 1920, 1080), QRect(20, 43, 1366, 728)):
+            for slot in range(9):
+                for width, height in ((W, H+39), (CW, CH), (112, 5)):
+                    aligned = snap.aligned(area, slot, width, height)
+                    self.assertTrue(area.contains(aligned.toRect()))
+                    self.assertEqual(snap.location(area, aligned.center().toPoint()), slot)
+
+    def test_snap_persists_across_size_changes(self):
+        w = self.w
+        w.location_actions[8].trigger()
+        area = w.screen().availableGeometry()
+        self.bridge.headset = Headset("Logitech G733", 55)
+        w.tick()
+        self.assertEqual(w.wide.translated(w.pos()), snap.aligned(area, 8, W, H+39))
+        w.set_fold_mode("line")
+        self.assertEqual(w.small.translated(w.pos()), snap.aligned(area, 8, 112, 5))
+        w.reset_position()
+        self.assertIsNone(w.snap_slot)
+
+    def test_charge_bar_preserves_volume_and_controls(self):
+        w = self.w
+        w.hover.expanded = w.hover.pinned = True
+        w.spring.snap(1)
+        for charge in (Headset("Bluetooth", 0), Headset("G733", 55, True),
+                       Headset("Buds", 100), Headset("Нет данных"), None):
+            self.bridge.headset = charge
+            w.tick()
+            self.assertEqual(w.box().height(), H + (39 if charge else 0))
+            self.assertEqual(w.hit(w.box().topLeft()+QPointF(175, 193)), "volume")
+            self.assertTrue(w.grab().toImage().hasAlphaChannel())
+            if charge:
+                self.assertEqual(w.hit(w.box().topLeft()+QPointF(175, 230)), "body")
+        self.assertFalse(self.bridge.commands)
+
+    def test_installed_update_click_requires_ready_helper(self):
+        panel = self.w.updates
+        panel.release = Release("1.7.0", 10, "a" * 64)
+        with patch("installer.installed",return_value=True), patch("update_ui.Transfer.start") as worker:
+            panel.offer()
+            self.assertEqual(panel.action.text(),"Обновить")
+            panel.act()
+            self.assertTrue(worker.call_args.kwargs["install"])
+            panel.job.result = "prepared", object()
+            with patch("installer.commit",return_value=True), patch("island.QApplication") as app:
+                panel.poll()
+                app.instance.return_value.exit.assert_called_once_with(0)
 
     def test_transparency_live_and_persisted(self):
         self.w.spring.snap(1)
