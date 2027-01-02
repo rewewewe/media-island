@@ -10,7 +10,7 @@ import time
 import comtypes
 from controls import PlayerControls, Sound, VOLUME_MODES
 from alerts import AlertFeed
-import headset
+import batteries
 from player_ui import is_yandex, YANDEX
 from winsdk.windows.media.control import (
     GlobalSystemMediaTransportControlsSessionManager as SessionManager,
@@ -92,7 +92,7 @@ class MediaBridge:
         self.track = Track()
         self.sound = Sound()
         self.alerts = AlertFeed()
-        self.headset = None
+        self.batteries = ()
         self.visible = True
         self._stop = threading.Event()
         self._loop = None
@@ -154,7 +154,7 @@ class MediaBridge:
         self._actions = asyncio.Queue()
         self._loop = asyncio.get_running_loop()
         jobs = [asyncio.create_task(fn()) for fn in
-                (self._read_media, self._commands, self._headset)]
+                (self._read_media, self._commands, self._batteries)]
         jobs.append(asyncio.create_task(self.alerts.listen(thumbnail)))
         if not self._stop.is_set():
             await self._quit.wait()
@@ -162,15 +162,15 @@ class MediaBridge:
             job.cancel()
         await asyncio.gather(*jobs, return_exceptions=True)
 
-    async def _headset(self):
+    async def _batteries(self):
         while True:
             if self.visible:
                 try:
-                    self.headset = await asyncio.wait_for(headset.read(), 7)
+                    self.batteries = await asyncio.wait_for(batteries.read(), 7)
                 except Exception:
-                    self.headset = None
+                    self.batteries = ()
             else:
-                self.headset = None
+                self.batteries = ()
             for _ in range(20 if self.visible else 1):
                 visible = self.visible
                 await asyncio.sleep(1)

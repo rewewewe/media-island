@@ -24,6 +24,7 @@ class Alert:
     title: str = field(default="", repr=False)
     body: str = field(default="", repr=False)
     logo: bytes = field(default=b"", repr=False)
+    device_icon: str = ""
 
 
 def request_access():

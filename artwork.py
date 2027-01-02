@@ -61,7 +61,36 @@ def glyph(p, kind, color):
     p.save()
     p.setBrush(color)
     p.setPen(Qt.PenStyle.NoPen)
-    if kind == "pause":
+    if kind == "headphones":
+        p.setPen(stroke(color, 1.7))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawArc(QRectF(-7.5, -7.5, 15, 16), 0, 180 * 16)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(color)
+        for x in (-8.5, 3.5):
+            p.drawRoundedRect(QRectF(x, -.5, 5, 8), 2.2, 2.2)
+    elif kind == "microphone":
+        p.drawRoundedRect(QRectF(-3.6, -9, 7.2, 11.6), 3.6, 3.6)
+        p.setPen(stroke(color, 1.65))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawArc(QRectF(-6.6, -8, 13.2, 13.4), 180 * 16, 180 * 16)
+        p.drawLine(0, 6, 0, 9)
+        p.drawLine(-3, 9, 3, 9)
+    elif kind == "mouse":
+        p.setPen(stroke(color, 1.65))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(QRectF(-6.2, -8.7, 12.4, 17.4), 6, 6)
+        p.setPen(stroke(color, 2.2))
+        p.drawLine(0, -5, 0, -2)
+    elif kind == "keyboard":
+        p.setPen(stroke(color, 1.55))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(QRectF(-9.5, -6.5, 19, 13), 2.8, 2.8)
+        for x in (-6, -3, 0, 3, 6):
+            for y in (-3, 0):
+                p.drawPoint(x, y)
+        p.drawLine(-4, 3, 4, 3)
+    elif kind == "pause":
         for x in (-7.8, 2):
             p.drawRoundedRect(QRectF(x, -9, 5.8, 18), 1.7, 1.7)
     elif kind in ("next", "prev", "play"):

@@ -12,7 +12,7 @@ import time
 from urllib.parse import urlsplit
 from urllib.request import build_opener, HTTPRedirectHandler, Request
 
-VERSION = "1.5.0"
+VERSION = "1.5.1"
 REPO = "rewewewe/media-island"
 LATEST = f"https://api.github.com/repos/{REPO}/releases/latest"
 RELEASES = f"https://github.com/{REPO}/releases"

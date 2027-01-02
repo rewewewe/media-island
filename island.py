@@ -28,13 +28,14 @@ import startup
 from banners import BannerGuard
 from popup import NotificationCard
 from alerts import Alert, BANNER_TIME, accepts_banners, request_access, request_done
+from batteries import ChargeReminder, DEVICE_NAMES, LOW_CHARGE, REMINDERS
 from update_ui import UpdatePanel
 from controls import VOLUME_MODES
 from volume_menu import VolumeMenu
 from media import MediaBridge, Sound, clamp
 from player_ui import is_yandex, YANDEX
 from motion import Hover, Spring
-from skin import CH, CW, H, HEADSET_H, LINE_H, LINE_W, MARGIN, MODE_BUTTON, SLIDERS, W, Skin, lerp
+from skin import CH, CW, H, BATTERY_H, LINE_H, LINE_W, MARGIN, MODE_BUTTON, SLIDERS, W, Skin, lerp
 
 APP = "Media Island"
 FOLD_MODES = {"compact": "Мини-плеер", "line": "Тонкая полоска",
@@ -74,7 +75,7 @@ class Island(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.setMouseTracking(True)
         self.setWindowTitle(APP)
-        self.setFixedSize(W + 2 * MARGIN, H + HEADSET_H + 2 * MARGIN)
+        self.setFixedSize(W + 2 * MARGIN, H + BATTERY_H + 2 * MARGIN)
         self.bridge, self.config = bridge, config
         self.skin, self.hover, self.spring = Skin(), Hover(), Spring()
         self.down_at = self.drag_origin = None
@@ -93,6 +94,9 @@ class Island(QWidget):
         self.open_until = 0
         self.feed = getattr(bridge, "alerts", None)
         self.notifications = cfg.get("notifications") is True
+        self.charge_enabled = cfg.get("charge_reminder") is not False
+        self.charge = ChargeReminder()
+        self.charge_retry_at = 0
         self.private = cfg.get("private_notifications") is True
         self.redirect = cfg.get("redirect_banners") is True
         self.guard = BannerGuard() if use_tray else None
@@ -232,6 +236,7 @@ class Island(QWidget):
                    check_updates=self.updates.auto.isChecked(), last_update_check=self.updates.last,
                    opacity=self.skin.opacity, reduced=self.skin.reduced,
                    volume_mode=self.skin.volume_mode, notifications=self.notifications,
+                   charge_reminder=self.charge_enabled,
                    private_notifications=self.private, redirect_banners=self.redirect)
         try:
             self.config.parent.mkdir(parents=True, exist_ok=True)
@@ -263,6 +268,11 @@ class Island(QWidget):
         self.volume_menu.aboutToHide.connect(self.volume_menu_closing)
         menu.addMenu(self.volume_menu)
         alerts = menu.addMenu("Уведомления")
+        self.charge_toggle = alerts.addAction(f"Напоминать о зарядке при {LOW_CHARGE}%")
+        self.charge_toggle.setCheckable(True)
+        self.charge_toggle.setChecked(self.charge_enabled)
+        self.charge_toggle.triggered.connect(self.enable_charge_reminder)
+        alerts.addSeparator()
         self.alert_toggle = alerts.addAction("Показывать под плеером")
         self.alert_toggle.setCheckable(True)
         self.alert_toggle.setChecked(self.notifications)
@@ -420,6 +430,24 @@ class Island(QWidget):
         self.sync_banners(time.monotonic())
         self.update()
 
+    def enable_charge_reminder(self, on):
+        self.charge_enabled = on
+        if not on and self.card.alert and self.card.alert.device_icon:
+            self.dismiss_alert()
+        self.save()
+
+    def show_charge_reminder(self, now):
+        if not self.charge_enabled or not self.charge.pending or now < self.charge_retry_at:
+            return
+        if not accepts_banners():
+            self.charge_retry_at = now + 2
+            return
+        item = self.charge.take()
+        name = DEVICE_NAMES[item.kind] if self.private else item.name
+        self.present_alert(Alert(name, REMINDERS[item.kind],
+                                 f"Осталось {item.percent}% заряда", device_icon=item.kind),
+                           preview=True)
+
     def enable_alerts(self, on):
         self.notifications = on
         if on:
@@ -482,10 +510,12 @@ class Island(QWidget):
                 self.banner_until += dt
             if now >= self.banner_until and not self.card.pressed:
                 self.banner.target = 0.0
-        elif ready and not held:
-            alert = self.feed.take(now)
-            if alert:
-                self.present_alert(alert)
+        elif not held:
+            self.show_charge_reminder(now)
+            if ready and not self.card.alert:
+                alert = self.feed.take(now)
+                if alert:
+                    self.present_alert(alert)
         if (self.pending_version and not self.card.alert and not held
                 and self.updates.auto.isChecked() and accepts_banners()):
             self.present_alert(Alert(APP, f"Доступна версия {self.pending_version}",
@@ -864,6 +894,11 @@ class Island(QWidget):
 
     def refresh_hover(self, point):
         key = self.hit(point)
+        hint = ""
+        if key == "body" and self.spring.value >= .99 and self.skin.batteries:
+            hint = self.skin.battery_hint(QPointF(point) - self.box().topLeft())
+        if self.toolTip() != hint:
+            self.setToolTip(hint)
         if key != self.skin.hot:
             self.skin.hot = key
             if key == "body":
@@ -888,10 +923,13 @@ class Island(QWidget):
                 self.move_widget(QCursor.pos(), modifiers)
         self.bridge.expanded = self.hover.expanded
         s = self.skin
-        headset = getattr(self.bridge, "headset", None)
-        if not held and s.headset != headset:
+        readings = getattr(self.bridge, "batteries", ())
+        if not held and s.batteries != readings:
             previous = s.height
-            s.headset = headset
+            self.charge.observe(readings)
+            if self.card.alert and self.card.alert.device_icon and self.charge.current is None:
+                self.dismiss_alert()
+            s.batteries = readings
             if previous != s.height:
                 self.layout_island()
             self.update()
@@ -1002,6 +1040,9 @@ def main():
     wake.timeout.connect(check_relaunch)
     wake.start(300)
     app.aboutToQuit.connect(window.shutdown)
+    if sys.argv[1:2] == ["--finish-update"]:
+        # Let the confirmation card finish before showing a low charge at startup.
+        window.charge_retry_at = time.monotonic() + 2
     window.reveal(initial=True)
     if len(sys.argv) == 4 and sys.argv[1] == "--finish-update":
         from installer import acknowledge

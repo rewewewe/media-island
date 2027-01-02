@@ -6,6 +6,7 @@ from unittest.mock import patch, Mock
 import zipfile
 
 import installer
+from package_windows import package
 from updates import Release, UpdateError
 
 
@@ -55,6 +56,18 @@ class Installation(unittest.TestCase):
         with self.assertRaises(UpdateError):
             installer.extract(self.archive, release, self.next)
         self.assertFalse(self.next.exists())
+
+    def test_windows_package_has_one_entry_point_and_can_be_installed(self):
+        self.app.write_bytes(payload())
+        archive = package(self.root)
+        with zipfile.ZipFile(archive) as z:
+            self.assertIsNone(z.testzip())
+            self.assertEqual([name for name in z.namelist() if not name.endswith(".txt")],
+                             [installer.MEMBER])
+            self.assertIn("Media Island/licenses/Components.txt", z.namelist())
+        release = Release("1.8.0", archive.stat().st_size, installer.sha(archive))
+        installer.extract(archive, release, self.next)
+        self.assertEqual(self.next.read_bytes(), self.app.read_bytes())
 
     def test_update_cannot_escape_directory(self):
         for bad in (".", "..", "a" * 31, "a" * 30 + "\\x", "/tmp", "a" * 33):

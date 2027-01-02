@@ -1,5 +1,6 @@
 """Qt painting in device-independent pixels. Geometry doubles as hit testing."""
 import math
+from html import escape
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import (
     QBrush, QColor, QFontMetricsF, QLinearGradient, QPainter, QPainterPath,
@@ -7,13 +8,14 @@ from PySide6.QtGui import (
 )
 from artwork import cover_and_color, font, glyph, mix, stroke, tint
 from media import Track, Sound, app_name, clamp
+from batteries import LOW_CHARGE
 from player_ui import is_yandex, YANDEX
 from motion import Spring, marquee_offset
 
 CW, CH = 238, 46
 LINE_W, LINE_H = 112, 5
 W, H = 378, 220
-HEADSET_H = 39
+BATTERY_H = 39
 MARGIN = 18
 BUTTONS = {
     "like": (339, 66, 17),
@@ -120,7 +122,7 @@ def surface(p, b, r, accent, f, opacity, backdrop=None):
 class Skin:
     def __init__(self):
         self.track, self.sound = Track(), Sound()
-        self.headset = None
+        self.batteries = ()
         self.cover, self.accent = cover_and_color(b"")
         self.old_cover, self.old_accent = self.cover, self.accent
         self.fade = 1.0
@@ -164,7 +166,7 @@ class Skin:
 
     @property
     def height(self):
-        return H + (HEADSET_H if self.headset else 0)
+        return H + (BATTERY_H if self.batteries else 0)
 
     def enabled(self, name):
         return {
@@ -401,28 +403,61 @@ class Skin:
             field(p, 130, 192, 182, "Сейчас недоступно", font(12), SUB, CENTER)
         value = f"{round(volume * 100)}%" if self.sound.available else "—"
         field(p, 315, 192, 41, value, font(12, True), SUB, RIGHT)
-        if self.headset:
-            self._battery(p, accent)
+        if self.batteries:
+            for rect, group in self.battery_tiles():
+                self._battery(p, accent, rect, group)
 
-    def _battery(self, p, accent):
-        item = self.headset
+    def battery_tiles(self):
+        count = min(len(self.batteries), 4)
+        if count:
+            width = (W - 36 - (count - 1) * 6) / count
+            for i in range(count):
+                group = self.batteries[i:] if i == count - 1 else self.batteries[i:i+1]
+                yield QRectF(18 + i * (width + 6), 213, width, 31), group
+
+    def battery_hint(self, point):
+        for rect, group in self.battery_tiles():
+            if rect.contains(point):
+                def label(item):
+                    value = "Нет данных" if item.percent is None else f"{item.percent}%"
+                    suffix = " · идёт зарядка" if item.charging else ""
+                    return f"{escape(item.name)} · {value}{suffix}"
+                return "<qt>" + "<br>".join(map(label, group)) + "</qt>"
+        return ""
+
+    def _battery(self, p, accent, rect, group):
+        if len(group) > 1:
+            rounded(p, rect, 15.5, tint(accent, 24))
+            field(p, rect.x(), rect.center().y(), rect.width(), f"+{len(group)}",
+                  font(13, True), WHITE, CENTER)
+            return
+        item = group[0]
         amount = item.percent
         color = (SUB if amount is None else QColor("#70e1af") if item.charging else
-                 QColor("#ff796d") if amount <= 15 else accent)
+                 QColor("#ff796d") if amount <= LOW_CHARGE else accent)
         p.save()
-        p.translate(18, 213)
-        rounded(p, QRectF(0, 0, W - 36, 31), 15.5, tint(color, 24))
-        p.setPen(stroke(color, 1.7))
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawArc(QRectF(13, 8, 15, 16), 0, 180 * 16)
-        for x in (12, 24):
-            rounded(p, QRectF(x, 15, 5, 8), 2.2, color)
+        p.translate(rect.topLeft())
+        width = rect.width()
+        rounded(p, QRectF(0, 0, width, 31), 15.5, tint(color, 24))
+        p.save()
+        p.translate(19, 15.5)
+        glyph(p, item.kind, color)
+        p.restore()
+        if len(self.batteries) > 1:
+            if width > 100:
+                rounded(p, QRectF(35, 13.5, width - 90, 4), 2, tint(WHITE, 35))
+                if amount:
+                    rounded(p, QRectF(35, 13.5, (width - 90) * amount / 100, 4), 2, color)
+            value = "—" if amount is None else f"{amount}%"
+            field(p, width - 47, 15, 38, value, font(12, True), color, RIGHT)
+            p.restore()
+            return
         field(p, 38, 15, 155, item.name, font(12, True), WHITE)
         if amount is None:
             field(p, 195, 15, 132, "Нет данных", font(12), SUB, RIGHT)
         else:
             if item.charging:
-                field(p, 176, 15, 108, "Заряжаются", font(11), color, RIGHT)
+                field(p, 194, 15, 90, "Зарядка", font(11), color, RIGHT)
             else:
                 for i in range(10):
                     tile = QRectF(201 + 8.6 * i, 11, 6, 9)

@@ -129,7 +129,13 @@ class NotificationCard(QWidget):
         surface(p, QRectF(0, 0, W, h), 25, accent, .95, .97, self.backdrop)
         tile = QRectF(17, (h - 48) / 2 - 2, 48, 48)
         rounded(p, tile, 15, tint(accent, 48))
-        if self.icon.isNull():
+        if self.alert.device_icon:
+            p.save()
+            p.translate(tile.center())
+            p.scale(1.55, 1.55)
+            glyph(p, self.alert.device_icon, accent)
+            p.restore()
+        elif self.icon.isNull():
             field(p, 17, tile.center().y() - 1, 48, self.alert.app[:1].upper(),
                   font(23, True), accent, CENTER)
         else:

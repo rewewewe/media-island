@@ -26,7 +26,7 @@ from skin import W, H, CW, CH, BUTTONS
 from popup import GAP, PAD, body_lines, placement
 from backdrop import strip
 from updates import Release
-from headset import Headset
+from batteries import Battery
 import snap
 
 
@@ -283,7 +283,7 @@ class WidgetTest(unittest.TestCase):
         w = self.w
         w.location_actions[8].trigger()
         area = w.screen().availableGeometry()
-        self.bridge.headset = Headset("Logitech G733", 55)
+        self.bridge.batteries = (Battery("Logitech G733", 55),)
         w.tick()
         self.assertEqual(w.wide.translated(w.pos()), snap.aligned(area, 8, W, H+39))
         w.set_fold_mode("line")
@@ -295,15 +295,120 @@ class WidgetTest(unittest.TestCase):
         w = self.w
         w.hover.expanded = w.hover.pinned = True
         w.spring.snap(1)
-        for charge in (Headset("Bluetooth", 0), Headset("G733", 55, True),
-                       Headset("Buds", 100), Headset("Нет данных"), None):
-            self.bridge.headset = charge
+        for charge in (Battery("Bluetooth", 0), Battery("G733", 55, True),
+                       Battery("Buds", 100), Battery("Нет данных"), None):
+            self.bridge.batteries = (charge,) if charge else ()
             w.tick()
             self.assertEqual(w.box().height(), H + (39 if charge else 0))
             self.assertEqual(w.hit(w.box().topLeft()+QPointF(175, 193)), "volume")
             self.assertTrue(w.grab().toImage().hasAlphaChannel())
             if charge:
                 self.assertEqual(w.hit(w.box().topLeft()+QPointF(175, 230)), "body")
+        self.assertFalse(self.bridge.commands)
+
+    @patch("island.accepts_banners", return_value=True)
+    def test_low_battery_card_without_windows_notifications(self, allowed):
+        w = self.w
+        w.skin.reduced = True
+        self.assertFalse(w.notifications)
+        self.bridge.batteries = (Battery("Logitech G733", 21),)
+        w.tick()
+        self.assertIsNone(w.card.alert)
+        self.bridge.batteries = (Battery("Logitech G733", 20),)
+        w.tick()
+        self.assertTrue(w.card.isVisible())
+        self.assertEqual(w.card.alert.app, "Logitech G733")
+        self.assertEqual(w.card.alert.title, "Пора зарядить наушники")
+        self.assertIn("20%", w.card.alert.body)
+        self.assertEqual(w.card.y() + PAD, w.y() + w.box().bottom() + GAP)
+        self.assertTrue(w.card.grab().toImage().hasAlphaChannel())
+        QTest.mouseClick(w.card, Qt.MouseButton.LeftButton)
+        w.tick()
+        self.bridge.batteries = (Battery("Logitech G733", 19),)
+        w.tick()
+        self.assertIsNone(w.card.alert)
+        self.assertFalse(self.bridge.commands)
+        self.assertFalse(w.updates.isVisible())
+
+    @patch("island.accepts_banners", return_value=True)
+    def test_charge_waits_for_current_card_and_skips_stale_reading(self, allowed):
+        w = self.w
+        w.skin.reduced = True
+        w.sample_alert()
+        original = w.card.alert
+        self.bridge.batteries = (Battery("Buds", 18),)
+        w.tick()
+        self.assertIs(w.card.alert, original)
+        self.bridge.batteries = (Battery("Buds", 18, True),)
+        w.dismiss_alert()
+        w.tick()
+        w.tick()
+        self.assertIsNone(w.card.alert)
+        self.bridge.batteries = (Battery("Buds", 18),)
+        w.tick()
+        self.assertIn("18%", w.card.alert.body)
+        self.bridge.batteries = (Battery("Buds", 18, True),)
+        w.tick()
+        self.assertIsNone(w.card.alert)
+
+    @patch("island.accepts_banners", return_value=False)
+    def test_charge_reminder_waits_for_quiet_mode_and_respects_privacy(self, allowed):
+        w = self.w
+        w.skin.reduced = True
+        w.hide_alert_text(True)
+        self.bridge.batteries = (Battery("Private device", 15),)
+        w.tick()
+        self.assertIsNone(w.card.alert)
+        allowed.return_value = True
+        w.step_alert(w.charge_retry_at + 1, .05, True)
+        self.assertIsNone(w.card.alert)
+        w.step_alert(w.charge_retry_at + 1, .05, False)
+        self.assertEqual(w.card.alert.app, "Наушники")
+        self.assertIn("15%", w.card.alert.body)
+        w.step_alert(w.banner_until + 1, .05, False)
+        self.assertIsNone(w.card.alert)
+
+    @patch("island.accepts_banners", return_value=True)
+    def test_charge_toggle_is_independent_and_saved(self, allowed):
+        w = self.w
+        w.skin.reduced = True
+        self.assertTrue(w.charge_toggle.isChecked())
+        w.charge_toggle.trigger()
+        self.assertFalse(read_config(w.config)["charge_reminder"])
+        self.bridge.batteries = (Battery("Buds", 15),)
+        w.tick()
+        self.assertIsNone(w.card.alert)
+        w.charge_toggle.trigger()
+        w.tick()
+        self.assertTrue(w.card.alert.device_icon)
+        self.assertFalse(w.notifications)
+        w.charge_toggle.trigger()
+        w.tick()
+        self.assertIsNone(w.card.alert)
+
+    @patch("island.accepts_banners", return_value=True)
+    def test_device_icons_and_sequential_low_charge_alerts(self, allowed):
+        w = self.w
+        w.skin.reduced = w.hover.expanded = w.hover.pinned = True
+        self.bridge.batteries = (Battery("G733", 20), Battery("Mic", 19, False, "microphone"),
+                                 Battery("Mouse", 18, False, "mouse"),
+                                 Battery("Keys", 17, False, "keyboard"))
+        w.tick()
+        tiles = list(w.skin.battery_tiles())
+        self.assertEqual(len(tiles), 4)
+        self.assertTrue(w.grab().toImage().hasAlphaChannel())
+        for rect, group in tiles:
+            self.assertIn(group[0].name, w.skin.battery_hint(rect.center()))
+            self.assertTrue(w.box().contains(rect.translated(w.box().topLeft())))
+        for kind, word in (("keyboard", "клавиатуру"), ("mouse", "мышь"),
+                           ("microphone", "микрофон"), ("headphones", "наушники")):
+            self.assertEqual(w.card.alert.device_icon, kind)
+            self.assertIn(word, w.card.alert.title)
+            self.assertTrue(w.card.grab().toImage().hasAlphaChannel())
+            w.dismiss_alert()
+            w.tick()
+            w.tick()
+        self.assertIsNone(w.card.alert)
         self.assertFalse(self.bridge.commands)
 
     def test_installed_update_click_requires_ready_helper(self):
