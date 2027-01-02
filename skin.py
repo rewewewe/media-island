@@ -3,7 +3,7 @@ import math
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import (
     QBrush, QColor, QFontMetricsF, QLinearGradient, QPainter, QPainterPath,
-    QPen, QRadialGradient,
+    QPen, QRadialGradient, QImage,
 )
 from artwork import cover_and_color, font, glyph, mix, stroke, tint
 from media import Track, Sound, app_name, clamp
@@ -11,6 +11,7 @@ from player_ui import is_yandex, YANDEX
 from motion import Spring, marquee_offset
 
 CW, CH = 238, 46
+ALERT_H = 94
 W, H = 378, 220
 MARGIN = 18
 BUTTONS = {
@@ -89,6 +90,10 @@ class Skin:
         self.pinned = False
         self.local_like = False
         self.notice = ""
+        self.alert = None
+        self.alert_level = self.alert_time = 0.0
+        self.alert_icon = QImage()
+        self.alert_color = QColor("#95bfff")
         self.volume_mode = "player"
         self.movement = {k: Spring() for k in (*BUTTONS, *SLIDERS, "mode")}
         self.hover = {k: Spring() for k in self.movement}
@@ -129,6 +134,8 @@ class Skin:
 
     def hit(self, point, t):
         x, y = point.x(), point.y()
+        if self.alert and y < 90:
+            return "dismiss" if self.alert_level > .65 else "disabled"
         if t < .32:
             cx, cy, r = COMPACT_PLAY
             if math.hypot(x - cx, y - cy) < r and self.track.app_id:
@@ -157,16 +164,19 @@ class Skin:
         b = QRectF(0, 0, w, h)
         f = clamp(t)
         accent = mix(self.old_accent, self.accent, smooth(self.fade))
-        radius = lerp(CH / 2, 32, f)
+        strength = smooth(self.alert_level)
+        accent = mix(accent, self.alert_color, strength)
+        radius = lerp(lerp(CH / 2, 28, strength), 32, f)
         self._surface(p, b, radius, accent, f)
         clip = QPainterPath()
         clip.addRoundedRect(b, radius, radius)
         p.setClipPath(clip)
         compact = 1 - smooth(f / .38)
         opened = smooth((f - .55) / .42)
-        self._cover(p, f)
-        self._metadata(p, f, now, accent)
-        if compact > 0 and self.track.app_id:
+        if strength < .4:
+            self._cover(p, f)
+            self._metadata(p, f, now, accent)
+        if compact > 0 and self.track.app_id and strength < .4:
             p.save()
             p.setOpacity(compact)
             p.translate(w - CW, 0)
@@ -180,8 +190,48 @@ class Skin:
             p.translate(-W / 2, -H)
             self._expanded(p, now, accent)
             p.restore()
-        start_x = CW - (57 if self.track.app_id else 32)
-        self._wave(p, lerp(start_x, w - 39, f), lerp(CH / 2, 28, f), accent, f)
+        if self.alert and strength >= .4:
+            self._alert(p, strength)
+        else:
+            start_x = CW - (57 if self.track.app_id else 32)
+            self._wave(p, lerp(start_x, w - 39, f), lerp(CH / 2, 28, f), accent, f)
+        p.restore()
+
+    def set_alert(self, alert):
+        self.alert = alert
+        self.alert_icon = QImage()
+        if alert:
+            hue = sum((n + 1) * ord(c) for n, c in enumerate(alert.app)) % 360
+            self.alert_color = QColor.fromHsv(hue, 93, 255)
+            if alert.logo:
+                self.alert_icon.loadFromData(alert.logo)
+
+    def _alert(self, p, strength):
+        item = self.alert
+        accent = self.alert_color
+        p.save()
+        p.setOpacity(smooth((strength - .4) / .56))
+        p.translate(0, -8 * (1 - strength))
+        tile = QRectF(18, 22, 48, 48)
+        rounded(p, tile, 15, tint(accent, 44))
+        if self.alert_icon.isNull():
+            field(p, 18, 45, 48, item.app[:1].upper(), font(22, True), accent, CENTER)
+        else:
+            p.drawImage(tile.adjusted(5, 5, -5, -5), self.alert_icon)
+        field(p, 81, 21, 233, item.app, font(12, True), accent)
+        field(p, 81, 44 if item.body else 51, 257, item.title or "Новое уведомление",
+              font(16, True), WHITE)
+        if item.body:
+            field(p, 81, 66, 267, item.body, font(13), SUB)
+        p.save()
+        p.translate(W - 27, 24)
+        rounded(p, QRectF(-11, -11, 22, 22), 11, tint(WHITE, 39 if self.hot == "dismiss" else 22))
+        p.scale(.77, .77)
+        glyph(p, "hide", WHITE)
+        p.restore()
+        # A slim countdown remains separate from the playback seek control.
+        rounded(p, QRectF(82, 82, 250, 2), 1, tint(WHITE, 26))
+        rounded(p, QRectF(82, 82, 250 * clamp(self.alert_time), 2), 1, tint(accent, 210))
         p.restore()
 
     def _surface(self, p, b, r, accent, f):
@@ -304,7 +354,8 @@ class Skin:
         else:
             rounded(p, QRectF(21, 103.5, W - 42, 1), .5, tint(WHITE, 31))
         for name in BUTTONS:
-            self._button(p, name, accent)
+            if name != "like" or self.alert is None:
+                self._button(p, name, accent)
         volume = self.sound.volume if self.volume_preview is None else self.volume_preview
         system = self.volume_mode == "system"
         color = QColor("#ffc477") if system else accent

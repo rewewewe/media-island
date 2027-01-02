@@ -17,6 +17,7 @@ from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, Qt
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtWidgets import QApplication
 
+from alerts import Alert, AlertFeed, BANNER_TIME
 from island import Island, frames, instance_event, on_screen, read_config
 from media import MediaBridge, Sound, Status, Track
 from motion import Hover, Spring, marquee_offset
@@ -309,6 +310,61 @@ class WidgetTest(unittest.TestCase):
         self.send(QEvent.Type.MouseButtonRelease, BUTTONS["like"][:2])
         self.assertEqual(self.bridge.commands, [("like",)])
         self.assertFalse(self.w.favorites_path.exists())
+
+    def test_explicit_exit_does_not_invoke_hide_to_tray(self):
+        with patch("island.QApplication") as app:
+            self.w.menu.actions()[-1].trigger()
+            app.instance.return_value.exit.assert_called_once_with(0)
+
+    def test_banner_times_out_and_never_acts_as_transport(self):
+        w = self.w
+        original = w.box()
+        w.present_alert(Alert("Сообщения", "Заголовок", "Текст"), preview=True)
+        end = w.banner_until
+        for i in range(50):
+            w.step_alert(end-BANNER_TIME+i*.016, .016, False)
+        self.assertAlmostEqual(w.box().width(), W)
+        self.assertGreater(w.box().height(), CH)
+        self.assertEqual(w.hit(w.box().center()), "dismiss")
+        self.assertTrue(w.grab().toImage().hasAlphaChannel())
+        self.click((215, 23))
+        self.assertFalse(self.bridge.commands)
+        for i in range(50):
+            w.step_alert(end+i*.016, .016, False)
+        self.assertIsNone(w.skin.alert)
+        self.assertEqual(original, w.box())
+
+    def test_notification_preserves_pinned_controls_and_clock(self):
+        w = self.w
+        w.hover.pinned = w.hover.expanded = True
+        w.spring.snap(1)
+        w.skin.reduced = True
+        w.present_alert(Alert("Приложение", "Очень длинная строка " * 22, "Б" * 800), True)
+        w.step_alert(w.banner_until - 1, .016, False)
+        self.click(BUTTONS["next"][:2])
+        self.assertEqual(self.bridge.commands, [("next",)])
+        self.assertEqual(w.hit(w.box().topLeft() + QPointF(339, 66)), "dismiss")
+        w.step_alert(w.banner_until + .1, .016, False)
+        self.assertIsNone(w.skin.alert)
+        self.assertTrue(w.hover.pinned)
+
+    def test_notification_privacy_and_settings_never_save_text(self):
+        w = self.w
+        w.feed = AlertFeed()
+        with patch("island.request_access", return_value=None):
+            w.alert_toggle.trigger()
+        self.assertTrue(w.notifications)
+        w.present_alert(Alert("Чат", "Не записывать"), True)
+        w.hide_text.trigger()
+        self.assertIsNone(w.skin.alert)
+        w.sample_alert()
+        self.assertFalse(w.skin.alert.title or w.skin.alert.body)
+        self.assertNotIn("Не записывать", w.config.read_text(encoding="utf-8"))
+        self.assertTrue(read_config(w.config)["private_notifications"])
+        w.alert_toggle.trigger()
+        self.assertFalse(w.notifications)
+        self.assertEqual(w.feed.status, "off")
+        self.assertIsNone(w.skin.alert)
 
     def test_empty_and_long_track_paint(self):
         for track in [Track(), Track("other", "Длинное название " * 20,

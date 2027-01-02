@@ -9,6 +9,7 @@ import time
 
 import comtypes
 from controls import PlayerControls, Sound, VOLUME_MODES
+from alerts import AlertFeed
 from player_ui import is_yandex, YANDEX
 from winsdk.windows.media.control import (
     GlobalSystemMediaTransportControlsSessionManager as SessionManager,
@@ -89,6 +90,7 @@ class MediaBridge:
     def __init__(self):
         self.track = Track()
         self.sound = Sound()
+        self.alerts = AlertFeed()
         self.visible = True
         self._stop = threading.Event()
         self._loop = None
@@ -151,6 +153,7 @@ class MediaBridge:
         self._loop = asyncio.get_running_loop()
         jobs = [asyncio.create_task(fn()) for fn in
                 (self._read_media, self._commands)]
+        jobs.append(asyncio.create_task(self.alerts.listen(thumbnail)))
         if not self._stop.is_set():
             await self._quit.wait()
         for job in jobs:

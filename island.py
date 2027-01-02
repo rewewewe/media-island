@@ -8,19 +8,20 @@ from pathlib import Path
 import sys
 import time
 
-from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer
-from PySide6.QtGui import QCursor, QIcon, QPainter, QPainterPath
+from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer, QUrl
+from PySide6.QtGui import QDesktopServices, QCursor, QIcon, QPainter, QPainterPath
 from PySide6.QtWidgets import (QApplication, QMenu, QSystemTrayIcon, QWidget, QLabel,
                                QVBoxLayout, QHBoxLayout, QSlider, QWidgetAction)
 
 from artwork import app_icon
 import startup
+from alerts import Alert, BANNER_TIME, request_access, request_done
 from controls import VOLUME_MODES
 from volume_menu import VolumeMenu
 from media import MediaBridge, Sound, clamp
 from player_ui import is_yandex, YANDEX
 from motion import Hover, Spring
-from skin import CH, CW, H, MARGIN, MODE_BUTTON, SLIDERS, W, Skin, lerp
+from skin import ALERT_H, CH, CW, H, MARGIN, MODE_BUTTON, SLIDERS, W, Skin, lerp
 
 APP = "Media Island"
 SERVER = r"Local\MediaIsland.Desktop.v2"
@@ -68,6 +69,13 @@ class Island(QWidget):
         self._tray = None
         self._quitting = False
         cfg = read_config(config)
+        self.feed = getattr(bridge, "alerts", None)
+        self.notifications = cfg.get("notifications") is True
+        self.private = cfg.get("private_notifications") is True
+        self.banner = Spring()
+        self.banner_until = 0.0
+        self._permission = None
+        self._preview = False
         mode = cfg.get("volume_mode")
         self.skin.volume_mode = mode if mode in VOLUME_MODES else "player"
         self.bridge.volume_mode = self.skin.volume_mode
@@ -135,13 +143,15 @@ class Island(QWidget):
 
     def box(self):
         t = self.spring.value
-        return QRectF(lerp(self.small.x(), self.wide.x(), t),
-                      lerp(self.small.y(), self.wide.y(), t),
-                      lerp(CW, W, t), lerp(CH, H, t))
+        a = clamp(self.banner.value)
+        y = lerp(self.small.y(), min(self.small.y(), self.wide.bottom() - ALERT_H), a)
+        return QRectF(lerp(lerp(self.small.x(), self.wide.x(), a), self.wide.x(), t),
+                      lerp(y, self.wide.y(), t), lerp(lerp(CW, W, a), W, t),
+                      lerp(lerp(CH, ALERT_H, a), H, t))
 
     def inside(self, point):
         box = self.box()
-        radius = lerp(CH / 2, 32, clamp(self.spring.value))
+        radius = lerp(lerp(CH / 2, 28, clamp(self.banner.value)), 32, clamp(self.spring.value))
         path = QPainterPath()
         path.addRoundedRect(box, radius, radius)
         return path.contains(QPointF(point))
@@ -154,7 +164,8 @@ class Island(QWidget):
     def save(self):
         cfg = dict(cx=self.anchor.x(), y=self.anchor.y(),
                    opacity=self.skin.opacity, reduced=self.skin.reduced,
-                   volume_mode=self.skin.volume_mode)
+                   volume_mode=self.skin.volume_mode, notifications=self.notifications,
+                   private_notifications=self.private)
         try:
             self.config.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.config.with_suffix(".tmp")
@@ -184,6 +195,23 @@ class Island(QWidget):
         self.volume_menu.selected.connect(self.select_volume_mode)
         self.volume_menu.aboutToHide.connect(self.volume_menu_closing)
         menu.addMenu(self.volume_menu)
+        alerts = menu.addMenu("Уведомления")
+        self.alert_toggle = alerts.addAction("Показывать на островке")
+        self.alert_toggle.setCheckable(True)
+        self.alert_toggle.setChecked(self.notifications)
+        self.alert_toggle.triggered.connect(self.enable_alerts)
+        self.hide_text = alerts.addAction("Скрывать текст")
+        self.hide_text.setCheckable(True)
+        self.hide_text.setChecked(self.private)
+        self.hide_text.triggered.connect(self.hide_alert_text)
+        alerts.addAction("Показать пример").triggered.connect(self.sample_alert)
+        alerts.addSeparator()
+        self.feed_status = alerts.addAction("")
+        self.feed_status.setEnabled(False)
+        self.access_settings = alerts.addAction("Разрешения Windows…")
+        self.access_settings.triggered.connect(lambda: QDesktopServices.openUrl(
+            QUrl("ms-settings:privacy-notifications")))
+        alerts.aboutToShow.connect(self.alert_status)
         menu.addSeparator()
         pin = menu.addAction("Оставить раскрытым")
         pin.setCheckable(True)
@@ -229,7 +257,9 @@ class Island(QWidget):
         self.saved_menu = menu.addMenu("Любимое на этом ПК")
         self.saved_menu.aboutToShow.connect(self.fill_favorites)
         menu.addSeparator()
-        menu.addAction("Выход").triggered.connect(QApplication.instance().quit)
+        # A normal Qt quit asks closeEvent first, which hides the widget to
+        # the tray. Explicit Exit must stop the event loop and run shutdown.
+        menu.addAction("Выход").triggered.connect(lambda: QApplication.instance().exit(0))
 
         def prepare():
             show.setText("Скрыть в трей" if self.isVisible() else "Показать островок")
@@ -238,6 +268,92 @@ class Island(QWidget):
             self.refresh_autostart()
         menu.aboutToShow.connect(prepare)
         return menu
+
+    def alert_status(self):
+        state = self.feed.status if self.feed else "error"
+        self.feed_status.setText({
+            "off": "Показ выключен", "ready": "Подключено к Windows",
+            "quiet": "Показ приостановлен", "denied": "Нет доступа к уведомлениям",
+            "error": "Windows не отвечает", "starting": "Подключение…",
+        }.get(state, "Подключение…"))
+        self.access_settings.setVisible(state in ("error", "denied"))
+
+    def reset_alerts(self):
+        self.skin.set_alert(None)
+        self._preview = False
+        self.banner.snap(0)
+        self.skin.alert_level = 0
+        if self.feed:
+            self.feed.configure(self.notifications and self.isVisible(), self.private)
+        self.update()
+
+    def enable_alerts(self, on):
+        self.notifications = on
+        if on:
+            try:
+                self._permission = request_access()
+                if self._permission is not None:
+                    QTimer.singleShot(200, self.check_permission)
+            except Exception:
+                self._permission = None
+        self.reset_alerts()
+        self.save()
+
+    def check_permission(self):
+        if self._permission is None or self._quitting:
+            return
+        try:
+            if not request_done(self._permission):
+                QTimer.singleShot(200, self.check_permission)
+                return
+        except Exception:
+            pass
+        self._permission = None
+        self.reset_alerts()
+
+    def hide_alert_text(self, on):
+        self.private = on
+        self.reset_alerts()
+        self.save()
+
+    def sample_alert(self):
+        if not self.isVisible():
+            self.reveal()
+        self.present_alert(Alert(APP) if self.private else
+                           Alert(APP, "Новое сообщение", "Так выглядит уведомление на островке"), True)
+
+    def present_alert(self, alert, preview=False):
+        self._preview = preview
+        self.skin.set_alert(alert)
+        self.banner.target = 1.0
+        self.banner_until = time.monotonic() + BANNER_TIME
+        self.skin.alert_time = 1.0
+        self.update()
+
+    def step_alert(self, now, dt, held):
+        s = self.skin
+        was_visible = s.alert is not None
+        ready = self.notifications and self.feed is not None and self.feed.status == "ready"
+        if was_visible and not self._preview and not ready:
+            self.banner.snap(0)
+        elif was_visible:
+            s.alert_time = clamp((self.banner_until - now) / BANNER_TIME)
+            if now >= self.banner_until and self.skin.pressed != "dismiss":
+                self.banner.target = 0.0
+        elif (ready and not held and self.skin.hot != "like"
+              and (self.hover.expanded or self.skin.hot != "toggle")):
+            alert = self.feed.take(now)
+            if alert:
+                self.present_alert(alert)
+        if s.reduced:
+            self.banner.snap(self.banner.target)
+        else:
+            self.banner.step(dt, 23, .86)
+        s.alert_level = clamp(self.banner.value)
+        if not self.banner.moving and self.banner.target == 0 and s.alert:
+            s.set_alert(None)
+            self._preview = False
+        return was_visible or s.alert is not None
 
     def refresh_autostart(self):
         try:
@@ -386,12 +502,16 @@ class Island(QWidget):
         self.bridge.expanded = False
         self.bridge.visible = False
         self.hide()
+        self.reset_alerts()
 
     def reveal(self):
+        hidden = not self.isVisible()
         self.bridge.visible = True
         self.bridge.command("refresh")
         self.layout_island()
         self.show()
+        if hidden:
+            self.reset_alerts()
         self.raise_()
         self._last = time.monotonic()
         self.timer.start(16)
@@ -401,6 +521,8 @@ class Island(QWidget):
     def shutdown(self):
         self._quitting = True
         self.volume_menu.close()
+        if self.feed:
+            self.feed.configure(False, True)
         if self._save_timer.isActive():
             self._save_timer.stop()
             self.save()
@@ -491,6 +613,8 @@ class Island(QWidget):
                 else:
                     self.hover.expanded = True
                     self.hover.blocked = False
+            elif key == "dismiss":
+                self.banner_until = 0
             elif key == "mode":
                 self.show_volume_menu()
             elif key == "pin":
@@ -556,6 +680,7 @@ class Island(QWidget):
         cursor = self.mapFromGlobal(QCursor.pos())
         inside = self.inside(cursor)
         held = self.down_at is not None or self.menu.isVisible() or self.volume_menu.isVisible()
+        alert_visible = self.step_alert(now, dt, held)
         self.hover.sample(inside, held, now)
         self.bridge.expanded = self.hover.expanded
         s = self.skin
@@ -605,9 +730,9 @@ class Island(QWidget):
         busy = self.spring.moving or held or s.fade < 1 or any(
             x.moving for seq in (s.hover, s.movement) for x in seq.values())
         animated = (track.playing or s.scroll) and not s.reduced
-        if busy or was_moving or changed or animated or pin_changed:
+        if busy or was_moving or changed or animated or pin_changed or alert_visible:
             self.update()
-        interval = 16 if busy else 32 if animated or inside else 55
+        interval = 16 if busy or self.banner.moving else 32 if animated or inside else 55
         if interval != self.timer.interval():
             self.timer.start(interval)
 
