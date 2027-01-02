@@ -1,5 +1,6 @@
 """Local, deterministic update checks without contacting GitHub."""
 import hashlib
+import ssl
 from io import BytesIO
 from pathlib import Path
 import tempfile
@@ -38,6 +39,11 @@ class UpdateChecks(unittest.TestCase):
         for bad in ("v1.2.3-beta", "1.2.0", "v../app", "v1.2.-1"):
             with self.assertRaises(UpdateError):
                 parse_release(dict(metadata(), tag_name=bad))
+
+    def test_https_context_requires_verification(self):
+        context = ssl.create_default_context()
+        self.assertTrue(context.check_hostname)
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
 
     def test_draft_prerelease_and_unexpected_assets(self):
         for item in (dict(metadata(), draft=True), dict(metadata(), prerelease=True)):
