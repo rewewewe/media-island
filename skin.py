@@ -3,7 +3,7 @@ import math
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import (
     QBrush, QColor, QFontMetricsF, QLinearGradient, QPainter, QPainterPath,
-    QPen, QRadialGradient, QImage,
+    QPen, QRadialGradient,
 )
 from artwork import cover_and_color, font, glyph, mix, stroke, tint
 from media import Track, Sound, app_name, clamp
@@ -11,7 +11,6 @@ from player_ui import is_yandex, YANDEX
 from motion import Spring, marquee_offset
 
 CW, CH = 238, 46
-ALERT_H = 94
 W, H = 378, 220
 MARGIN = 18
 BUTTONS = {
@@ -77,6 +76,38 @@ def field(p, x, y, width, text, f, color, align=LEFT, scroll=None):
     p.restore()
 
 
+def surface(p, b, r, accent, f, opacity):
+    # A soft edge outside, followed by two low-alpha lighting layers inside.
+    p.save()
+    outer = QPainterPath()
+    outer.addRect(b.adjusted(-12, -9, 12, 16))
+    outer.addRoundedRect(b, r, r)
+    p.setClipPath(outer)
+    p.setOpacity(opacity)
+    for n in range(9, 0, -1):
+        rect = b.adjusted(-n, -n * .4, n, n * 1.5)
+        rounded(p, rect, r + n, QColor(0, 0, 5, max(1, round(13 - n * 1.5))))
+    p.restore()
+    base = QLinearGradient(0, 0, b.width() * .3, b.height())
+    # A nonzero alpha keeps the entire hit area at 100% transparency.
+    alpha = max(1, opacity * 255)
+    base.setColorAt(0, tint("#18181f", alpha))
+    base.setColorAt(1, tint("#08080d", alpha))
+    rounded(p, b, r, base)
+    light = QRadialGradient(35, 2, 170 + 145 * f)
+    light.setColorAt(0, tint(accent, (45 + f * 17) * opacity))
+    light.setColorAt(.55, tint(accent, 14 * opacity))
+    light.setColorAt(1, tint(accent, 0))
+    rounded(p, b, r, light)
+    edge = QLinearGradient(0, 0, b.width() * .15, b.height())
+    edge.setColorAt(0, QColor(255, 255, 255, 81))
+    edge.setColorAt(.4, QColor(255, 255, 255, 27))
+    edge.setColorAt(1, QColor(255, 255, 255, 39))
+    p.setPen(QPen(QBrush(edge), 1.0))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawRoundedRect(b.adjusted(.5, .5, -.5, -.5), r - .5, r - .5)
+
+
 class Skin:
     def __init__(self):
         self.track, self.sound = Track(), Sound()
@@ -90,10 +121,6 @@ class Skin:
         self.pinned = False
         self.local_like = False
         self.notice = ""
-        self.alert = None
-        self.alert_level = self.alert_time = 0.0
-        self.alert_icon = QImage()
-        self.alert_color = QColor("#95bfff")
         self.volume_mode = "player"
         self.movement = {k: Spring() for k in (*BUTTONS, *SLIDERS, "mode")}
         self.hover = {k: Spring() for k in self.movement}
@@ -134,8 +161,6 @@ class Skin:
 
     def hit(self, point, t):
         x, y = point.x(), point.y()
-        if self.alert and y < 90:
-            return "dismiss" if self.alert_level > .65 else "disabled"
         if t < .32:
             cx, cy, r = COMPACT_PLAY
             if math.hypot(x - cx, y - cy) < r and self.track.app_id:
@@ -164,19 +189,16 @@ class Skin:
         b = QRectF(0, 0, w, h)
         f = clamp(t)
         accent = mix(self.old_accent, self.accent, smooth(self.fade))
-        strength = smooth(self.alert_level)
-        accent = mix(accent, self.alert_color, strength)
-        radius = lerp(lerp(CH / 2, 28, strength), 32, f)
-        self._surface(p, b, radius, accent, f)
+        radius = lerp(CH / 2, 32, f)
+        surface(p, b, radius, accent, f, self.opacity)
         clip = QPainterPath()
         clip.addRoundedRect(b, radius, radius)
         p.setClipPath(clip)
         compact = 1 - smooth(f / .38)
         opened = smooth((f - .55) / .42)
-        if strength < .4:
-            self._cover(p, f)
-            self._metadata(p, f, now, accent)
-        if compact > 0 and self.track.app_id and strength < .4:
+        self._cover(p, f)
+        self._metadata(p, f, now, accent)
+        if compact > 0 and self.track.app_id:
             p.save()
             p.setOpacity(compact)
             p.translate(w - CW, 0)
@@ -190,80 +212,9 @@ class Skin:
             p.translate(-W / 2, -H)
             self._expanded(p, now, accent)
             p.restore()
-        if self.alert and strength >= .4:
-            self._alert(p, strength)
-        else:
-            start_x = CW - (57 if self.track.app_id else 32)
-            self._wave(p, lerp(start_x, w - 39, f), lerp(CH / 2, 28, f), accent, f)
+        start_x = CW - (57 if self.track.app_id else 32)
+        self._wave(p, lerp(start_x, w - 39, f), lerp(CH / 2, 28, f), accent, f)
         p.restore()
-
-    def set_alert(self, alert):
-        self.alert = alert
-        self.alert_icon = QImage()
-        if alert:
-            hue = sum((n + 1) * ord(c) for n, c in enumerate(alert.app)) % 360
-            self.alert_color = QColor.fromHsv(hue, 93, 255)
-            if alert.logo:
-                self.alert_icon.loadFromData(alert.logo)
-
-    def _alert(self, p, strength):
-        item = self.alert
-        accent = self.alert_color
-        p.save()
-        p.setOpacity(smooth((strength - .4) / .56))
-        p.translate(0, -8 * (1 - strength))
-        tile = QRectF(18, 22, 48, 48)
-        rounded(p, tile, 15, tint(accent, 44))
-        if self.alert_icon.isNull():
-            field(p, 18, 45, 48, item.app[:1].upper(), font(22, True), accent, CENTER)
-        else:
-            p.drawImage(tile.adjusted(5, 5, -5, -5), self.alert_icon)
-        field(p, 81, 21, 233, item.app, font(12, True), accent)
-        field(p, 81, 44 if item.body else 51, 257, item.title or "Новое уведомление",
-              font(16, True), WHITE)
-        if item.body:
-            field(p, 81, 66, 267, item.body, font(13), SUB)
-        p.save()
-        p.translate(W - 27, 24)
-        rounded(p, QRectF(-11, -11, 22, 22), 11, tint(WHITE, 39 if self.hot == "dismiss" else 22))
-        p.scale(.77, .77)
-        glyph(p, "hide", WHITE)
-        p.restore()
-        # A slim countdown remains separate from the playback seek control.
-        rounded(p, QRectF(82, 82, 250, 2), 1, tint(WHITE, 26))
-        rounded(p, QRectF(82, 82, 250 * clamp(self.alert_time), 2), 1, tint(accent, 210))
-        p.restore()
-
-    def _surface(self, p, b, r, accent, f):
-        # A soft edge outside, followed by two low-alpha lighting layers inside.
-        p.save()
-        outer = QPainterPath()
-        outer.addRect(b.adjusted(-12, -9, 12, 16))
-        outer.addRoundedRect(b, r, r)
-        p.setClipPath(outer)
-        p.setOpacity(self.opacity)
-        for n in range(9, 0, -1):
-            rect = b.adjusted(-n, -n * .4, n, n * 1.5)
-            rounded(p, rect, r + n, QColor(0, 0, 5, max(1, round(13 - n * 1.5))))
-        p.restore()
-        base = QLinearGradient(0, 0, b.width() * .3, b.height())
-        # A nonzero alpha keeps the entire hit area at 100% transparency.
-        alpha = max(1, self.opacity * 255)
-        base.setColorAt(0, tint("#18181f", alpha))
-        base.setColorAt(1, tint("#08080d", alpha))
-        rounded(p, b, r, base)
-        light = QRadialGradient(35, 2, 170 + 145 * f)
-        light.setColorAt(0, tint(accent, (45 + f * 17) * self.opacity))
-        light.setColorAt(.55, tint(accent, 14 * self.opacity))
-        light.setColorAt(1, tint(accent, 0))
-        rounded(p, b, r, light)
-        edge = QLinearGradient(0, 0, b.width() * .15, b.height())
-        edge.setColorAt(0, QColor(255, 255, 255, 81))
-        edge.setColorAt(.4, QColor(255, 255, 255, 27))
-        edge.setColorAt(1, QColor(255, 255, 255, 39))
-        p.setPen(QPen(QBrush(edge), 1.0))
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawRoundedRect(b.adjusted(.5, .5, -.5, -.5), r - .5, r - .5)
 
     def _cover(self, p, f):
         pos = lerp(7, 19, f)
@@ -354,8 +305,7 @@ class Skin:
         else:
             rounded(p, QRectF(21, 103.5, W - 42, 1), .5, tint(WHITE, 31))
         for name in BUTTONS:
-            if name != "like" or self.alert is None:
-                self._button(p, name, accent)
+            self._button(p, name, accent)
         volume = self.sound.volume if self.volume_preview is None else self.volume_preview
         system = self.volume_mode == "system"
         color = QColor("#ffc477") if system else accent

@@ -14,8 +14,8 @@ from winsdk.windows.ui.notifications.management import (
 )
 
 BANNER_TIME = 5.0
-LIMIT = 3
-MAX_AGE = 20
+LIMIT = 30
+MAX_AGE = 90
 
 
 @dataclass(frozen=True)
@@ -92,6 +92,14 @@ class AlertFeed:
         self._private = True
         self._seen = None
         self.status = "off"
+        self._last_poll = 0.0
+
+    def healthy(self, now):
+        return self.status == "ready" and now - self._last_poll < 5
+
+    def duration(self):
+        with self._lock:
+            return 2.0 if len(self._queue) >= 3 else BANNER_TIME
 
     def configure(self, enabled, private):
         with self._lock:
@@ -132,6 +140,7 @@ class AlertFeed:
             keys = set(latest)
             new = keys - self._seen if self._seen is not None else set()
             self._seen = keys
+            self._last_poll = time.monotonic()
             self.status = "ready"
             private = self._private
         wall = time.time()
@@ -158,4 +167,5 @@ class AlertFeed:
                     # An app may close or Windows may revoke permission mid-query.
                     # Never serialize a WinRT exception containing message data.
                     self._reset(generation, "error")
-            await asyncio.sleep(3 if self.status in ("denied", "error") else .85)
+            delay = .45 if self._enabled else .85
+            await asyncio.sleep(3 if self.status in ("denied", "error") else delay)

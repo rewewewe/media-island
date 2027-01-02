@@ -13,8 +13,9 @@ from dataclasses import replace
 from unittest.mock import AsyncMock, patch
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
-from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, Qt
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QSize, Qt
 from PySide6.QtGui import QMouseEvent
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from alerts import Alert, AlertFeed, BANNER_TIME
@@ -22,6 +23,7 @@ from island import Island, frames, instance_event, on_screen, read_config
 from media import MediaBridge, Sound, Status, Track
 from motion import Hover, Spring, marquee_offset
 from skin import W, H, CW, CH, BUTTONS
+from popup import GAP, PAD, body_lines, placement
 
 
 class MotionTest(unittest.TestCase):
@@ -323,15 +325,21 @@ class WidgetTest(unittest.TestCase):
         end = w.banner_until
         for i in range(50):
             w.step_alert(end-BANNER_TIME+i*.016, .016, False)
-        self.assertAlmostEqual(w.box().width(), W)
-        self.assertGreater(w.box().height(), CH)
-        self.assertEqual(w.hit(w.box().center()), "dismiss")
-        self.assertTrue(w.grab().toImage().hasAlphaChannel())
-        self.click((215, 23))
+        self.assertEqual(w.box(), original)
+        self.assertTrue(w.card.isVisible() and w.card.isWindow())
+        self.assertTrue(w.card.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus)
+        self.assertEqual(w.card.y() + PAD, w.y() + original.bottom() + GAP)
+        self.assertEqual(w.hit(w.box().center()), "body")
+        self.assertTrue(w.card.grab().toImage().hasAlphaChannel())
+        QTest.mouseClick(w.card, Qt.MouseButton.LeftButton)
+        self.assertEqual(w.banner.target, 0)
         self.assertFalse(self.bridge.commands)
+        self.click((215, 23))
+        self.assertEqual(self.bridge.commands, [("toggle",)])
         for i in range(50):
             w.step_alert(end+i*.016, .016, False)
-        self.assertIsNone(w.skin.alert)
+        self.assertIsNone(w.card.alert)
+        self.assertFalse(w.card.isVisible())
         self.assertEqual(original, w.box())
 
     def test_notification_preserves_pinned_controls_and_clock(self):
@@ -343,10 +351,45 @@ class WidgetTest(unittest.TestCase):
         w.step_alert(w.banner_until - 1, .016, False)
         self.click(BUTTONS["next"][:2])
         self.assertEqual(self.bridge.commands, [("next",)])
-        self.assertEqual(w.hit(w.box().topLeft() + QPointF(339, 66)), "dismiss")
+        self.assertEqual(w.hit(w.box().topLeft() + QPointF(339, 66)), "like")
+        self.assertEqual(w.card.y() + PAD, w.y() + w.box().bottom() + GAP)
         w.step_alert(w.banner_until + .1, .016, False)
-        self.assertIsNone(w.skin.alert)
+        self.assertIsNone(w.card.alert)
         self.assertTrue(w.hover.pinned)
+
+    def test_card_edges_and_long_text(self):
+        area = QRect(-1920, -180, 1920, 1080)
+        self.assertEqual(len(body_lines("Очень длинный текст " * 120)), 2)
+        self.assertEqual(len(body_lines("Текст")), 1)
+        self.assertFalse(body_lines(""))
+        for point in (area.bottomLeft(), area.bottomRight(), area.topLeft(), area.topRight()):
+            for player in frames(on_screen(point, area), area):
+                card = QRect(placement(player, area, 126), QSize(W, 126))
+                self.assertTrue(area.contains(card))
+                self.assertFalse(card.intersects(player.toRect()))
+
+    def test_hidden_or_disconnected_widget_releases_banners(self):
+        w = self.w
+        w.feed = AlertFeed()
+        with patch("island.BannerGuard") as factory:
+            w.guard = factory()
+            w.notifications = True
+            w.feed.status = "ready"
+            w.feed._last_poll = time.monotonic()
+            w.redirect_toggle.trigger()
+            self.assertTrue(read_config(w.config)["redirect_banners"])
+            self.assertTrue(w.guard.sync.call_args.args[0])
+            w.present_alert(Alert("Тест"))
+            w.feed.status = "denied"
+            w.tick()
+            self.assertFalse(w.guard.sync.call_args.args[0])
+            self.assertFalse(w.card.isVisible())
+            w.feed.status = "ready"
+            w.sync_banners(w.feed._last_poll + 10)
+            self.assertFalse(w.guard.sync.call_args.args[0])
+            w.hide()
+            w.reset_alerts()
+            self.assertFalse(w.guard.sync.call_args.args[0])
 
     def test_notification_privacy_and_settings_never_save_text(self):
         w = self.w
@@ -356,15 +399,15 @@ class WidgetTest(unittest.TestCase):
         self.assertTrue(w.notifications)
         w.present_alert(Alert("Чат", "Не записывать"), True)
         w.hide_text.trigger()
-        self.assertIsNone(w.skin.alert)
+        self.assertIsNone(w.card.alert)
         w.sample_alert()
-        self.assertFalse(w.skin.alert.title or w.skin.alert.body)
+        self.assertFalse(w.card.alert.title or w.card.alert.body)
         self.assertNotIn("Не записывать", w.config.read_text(encoding="utf-8"))
         self.assertTrue(read_config(w.config)["private_notifications"])
         w.alert_toggle.trigger()
         self.assertFalse(w.notifications)
         self.assertEqual(w.feed.status, "off")
-        self.assertIsNone(w.skin.alert)
+        self.assertIsNone(w.card.alert)
 
     def test_empty_and_long_track_paint(self):
         for track in [Track(), Track("other", "Длинное название " * 20,

@@ -6,7 +6,7 @@ import time
 import unittest
 from unittest.mock import Mock, AsyncMock, PropertyMock, patch
 
-from alerts import Access, Alert, AlertFeed, MAX_AGE, extract, request_access
+from alerts import Access, Alert, AlertFeed, LIMIT, MAX_AGE, extract, request_access
 
 
 def toast(idx, age=0):
@@ -50,7 +50,8 @@ class FeedTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_burst_is_bounded_and_expires(self):
         await self.poll()
-        await self.poll(*[toast(i, 8-i) for i in range(8)])
+        await self.poll(*[toast(i, LIMIT+5-i) for i in range(LIMIT+5)])
+        self.assertEqual(self.feed.duration(), 2)
         self.assertEqual(self.take().title, "Заголовок 5")
         self.assertIsNone(self.feed.take(time.monotonic() + MAX_AGE + 1))
         await self.poll(toast(21, MAX_AGE + 5))

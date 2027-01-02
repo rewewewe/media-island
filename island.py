@@ -8,6 +8,10 @@ from pathlib import Path
 import sys
 import time
 
+if __name__ == "__main__" and sys.argv[1:] == ["--banner-guard"]:
+    from banners import guard
+    sys.exit(guard())
+
 from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices, QCursor, QIcon, QPainter, QPainterPath
 from PySide6.QtWidgets import (QApplication, QMenu, QSystemTrayIcon, QWidget, QLabel,
@@ -15,13 +19,15 @@ from PySide6.QtWidgets import (QApplication, QMenu, QSystemTrayIcon, QWidget, QL
 
 from artwork import app_icon
 import startup
+from banners import BannerGuard
+from popup import NotificationCard
 from alerts import Alert, BANNER_TIME, request_access, request_done
 from controls import VOLUME_MODES
 from volume_menu import VolumeMenu
 from media import MediaBridge, Sound, clamp
 from player_ui import is_yandex, YANDEX
 from motion import Hover, Spring
-from skin import ALERT_H, CH, CW, H, MARGIN, MODE_BUTTON, SLIDERS, W, Skin, lerp
+from skin import CH, CW, H, MARGIN, MODE_BUTTON, SLIDERS, W, Skin, lerp
 
 APP = "Media Island"
 SERVER = r"Local\MediaIsland.Desktop.v2"
@@ -72,6 +78,10 @@ class Island(QWidget):
         self.feed = getattr(bridge, "alerts", None)
         self.notifications = cfg.get("notifications") is True
         self.private = cfg.get("private_notifications") is True
+        self.redirect = cfg.get("redirect_banners") is True
+        self.guard = BannerGuard() if use_tray else None
+        self.card = NotificationCard(self)
+        self.card.dismissed.connect(self.dismiss_alert)
         self.banner = Spring()
         self.banner_until = 0.0
         self._permission = None
@@ -143,15 +153,12 @@ class Island(QWidget):
 
     def box(self):
         t = self.spring.value
-        a = clamp(self.banner.value)
-        y = lerp(self.small.y(), min(self.small.y(), self.wide.bottom() - ALERT_H), a)
-        return QRectF(lerp(lerp(self.small.x(), self.wide.x(), a), self.wide.x(), t),
-                      lerp(y, self.wide.y(), t), lerp(lerp(CW, W, a), W, t),
-                      lerp(lerp(CH, ALERT_H, a), H, t))
+        return QRectF(lerp(self.small.x(), self.wide.x(), t),
+                      lerp(self.small.y(), self.wide.y(), t), lerp(CW, W, t), lerp(CH, H, t))
 
     def inside(self, point):
         box = self.box()
-        radius = lerp(lerp(CH / 2, 28, clamp(self.banner.value)), 32, clamp(self.spring.value))
+        radius = lerp(CH / 2, 32, clamp(self.spring.value))
         path = QPainterPath()
         path.addRoundedRect(box, radius, radius)
         return path.contains(QPointF(point))
@@ -165,7 +172,7 @@ class Island(QWidget):
         cfg = dict(cx=self.anchor.x(), y=self.anchor.y(),
                    opacity=self.skin.opacity, reduced=self.skin.reduced,
                    volume_mode=self.skin.volume_mode, notifications=self.notifications,
-                   private_notifications=self.private)
+                   private_notifications=self.private, redirect_banners=self.redirect)
         try:
             self.config.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.config.with_suffix(".tmp")
@@ -196,10 +203,14 @@ class Island(QWidget):
         self.volume_menu.aboutToHide.connect(self.volume_menu_closing)
         menu.addMenu(self.volume_menu)
         alerts = menu.addMenu("Уведомления")
-        self.alert_toggle = alerts.addAction("Показывать на островке")
+        self.alert_toggle = alerts.addAction("Показывать под плеером")
         self.alert_toggle.setCheckable(True)
         self.alert_toggle.setChecked(self.notifications)
         self.alert_toggle.triggered.connect(self.enable_alerts)
+        self.redirect_toggle = alerts.addAction("Скрывать баннеры Windows")
+        self.redirect_toggle.setCheckable(True)
+        self.redirect_toggle.setChecked(self.redirect)
+        self.redirect_toggle.triggered.connect(self.set_redirect)
         self.hide_text = alerts.addAction("Скрывать текст")
         self.hide_text.setCheckable(True)
         self.hide_text.setChecked(self.private)
@@ -271,20 +282,34 @@ class Island(QWidget):
 
     def alert_status(self):
         state = self.feed.status if self.feed else "error"
+        self.redirect_toggle.setEnabled(self.notifications)
         self.feed_status.setText({
             "off": "Показ выключен", "ready": "Подключено к Windows",
             "quiet": "Показ приостановлен", "denied": "Нет доступа к уведомлениям",
             "error": "Windows не отвечает", "starting": "Подключение…",
         }.get(state, "Подключение…"))
+        if self.redirect and state == "ready" and self.guard:
+            self.feed_status.setText(self.guard.status)
         self.access_settings.setVisible(state in ("error", "denied"))
 
+    def set_redirect(self, on):
+        self.redirect = on
+        self.sync_banners(time.monotonic())
+        self.save()
+
+    def sync_banners(self, now):
+        if self.guard:
+            active = (self.notifications and self.redirect and self.isVisible()
+                      and self.feed is not None and self.feed.healthy(now))
+            self.guard.sync(active, now)
+
     def reset_alerts(self):
-        self.skin.set_alert(None)
+        self.card.clear()
         self._preview = False
         self.banner.snap(0)
-        self.skin.alert_level = 0
         if self.feed:
             self.feed.configure(self.notifications and self.isVisible(), self.private)
+        self.sync_banners(time.monotonic())
         self.update()
 
     def enable_alerts(self, on):
@@ -320,40 +345,47 @@ class Island(QWidget):
         if not self.isVisible():
             self.reveal()
         self.present_alert(Alert(APP) if self.private else
-                           Alert(APP, "Новое сообщение", "Так выглядит уведомление на островке"), True)
+                           Alert(APP, "Новое сообщение", "Теперь уведомления появляются в отдельном окне."), True)
 
     def present_alert(self, alert, preview=False):
         self._preview = preview
-        self.skin.set_alert(alert)
+        self.card.present(alert)
         self.banner.target = 1.0
-        self.banner_until = time.monotonic() + BANNER_TIME
-        self.skin.alert_time = 1.0
-        self.update()
+        self.duration = BANNER_TIME if preview or not self.feed else self.feed.duration()
+        self.banner_until = time.monotonic() + self.duration
+        self.timer.start(16)
+
+    def dismiss_alert(self):
+        self.banner_until = 0
+        self.banner.target = 0
+        self.timer.start(16)
 
     def step_alert(self, now, dt, held):
-        s = self.skin
-        was_visible = s.alert is not None
-        ready = self.notifications and self.feed is not None and self.feed.status == "ready"
-        if was_visible and not self._preview and not ready:
+        self.sync_banners(now)
+        ready = self.notifications and self.feed is not None and self.feed.healthy(now)
+        if self.card.alert and not self._preview and not ready:
+            self.card.clear()
             self.banner.snap(0)
-        elif was_visible:
-            s.alert_time = clamp((self.banner_until - now) / BANNER_TIME)
-            if now >= self.banner_until and self.skin.pressed != "dismiss":
+        elif self.card.alert:
+            if self.card.underMouse() and self.banner.target and not self._preview:
+                self.banner_until += dt
+            if now >= self.banner_until and not self.card.pressed:
                 self.banner.target = 0.0
-        elif (ready and not held and self.skin.hot != "like"
-              and (self.hover.expanded or self.skin.hot != "toggle")):
+        elif ready and not held:
             alert = self.feed.take(now)
             if alert:
                 self.present_alert(alert)
-        if s.reduced:
+        if self.skin.reduced:
             self.banner.snap(self.banner.target)
         else:
-            self.banner.step(dt, 23, .86)
-        s.alert_level = clamp(self.banner.value)
-        if not self.banner.moving and self.banner.target == 0 and s.alert:
-            s.set_alert(None)
+            self.banner.step(dt, 22, .76)
+        if not self.banner.moving and self.banner.target == 0 and self.card.alert:
+            self.card.clear()
             self._preview = False
-        return was_visible or s.alert is not None
+        if self.card.alert:
+            screen = QApplication.screenAt(self.anchor) or self.screen()
+            self.card.follow(self.box().translated(self.pos()), screen.availableGeometry(),
+                             self.banner.value, (self.banner_until - now) / self.duration)
 
     def refresh_autostart(self):
         try:
@@ -520,6 +552,9 @@ class Island(QWidget):
 
     def shutdown(self):
         self._quitting = True
+        self.card.clear()
+        if self.guard:
+            self.guard.close()
         self.volume_menu.close()
         if self.feed:
             self.feed.configure(False, True)
@@ -613,8 +648,6 @@ class Island(QWidget):
                 else:
                     self.hover.expanded = True
                     self.hover.blocked = False
-            elif key == "dismiss":
-                self.banner_until = 0
             elif key == "mode":
                 self.show_volume_menu()
             elif key == "pin":
@@ -680,8 +713,7 @@ class Island(QWidget):
         cursor = self.mapFromGlobal(QCursor.pos())
         inside = self.inside(cursor)
         held = self.down_at is not None or self.menu.isVisible() or self.volume_menu.isVisible()
-        alert_visible = self.step_alert(now, dt, held)
-        self.hover.sample(inside, held, now)
+        self.hover.sample(inside, held or (self.card.isVisible() and self.card.underMouse()), now)
         self.bridge.expanded = self.hover.expanded
         s = self.skin
         was_moving = self.spring.moving or self.hover.expanded != self.spring.target
@@ -695,6 +727,7 @@ class Island(QWidget):
             self.spring.snap(self.spring.target)
         else:
             self.spring.step(dt, 20 if self.hover.expanded else 22, .76)
+        self.step_alert(now, dt, held)
         pin_changed = s.pinned != self.hover.pinned
         s.pinned = self.hover.pinned
         self.refresh_hover(cursor)
@@ -730,7 +763,7 @@ class Island(QWidget):
         busy = self.spring.moving or held or s.fade < 1 or any(
             x.moving for seq in (s.hover, s.movement) for x in seq.values())
         animated = (track.playing or s.scroll) and not s.reduced
-        if busy or was_moving or changed or animated or pin_changed or alert_visible:
+        if busy or was_moving or changed or animated or pin_changed:
             self.update()
         interval = 16 if busy or self.banner.moving else 32 if animated or inside else 55
         if interval != self.timer.interval():
